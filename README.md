@@ -110,7 +110,22 @@ ruff check app tests
 | ---------- | --------- | ---------------------------------------- |
 | `GET`      | `/health` | Service status (no auth, no dependencies)|
 | `POST`     | `/events` | Publish an event to the `events` topic; returns `202` |
+| `GET`      | `/events` | List stored events, newest first, with filters and pagination |
 | `GET`      | `/docs`   | Interactive Swagger UI                   |
+
+Query an event feed:
+
+```bash
+# All events, newest first
+curl http://localhost:8000/events
+
+# Only page views from the web, in a time window, second page of 10
+curl "http://localhost:8000/events?event_type=page_view&source=web&start=2026-12-17T00:00:00Z&end=2026-12-17T23:59:59Z&limit=10&offset=10"
+```
+
+`GET /events` accepts `event_type`, `source`, `start` and `end` (ISO 8601)
+filters plus `limit` (1-100, default 50) and `offset` (default 0), and
+returns `{"events": [...], "total": N, "limit": 50, "offset": 0}`.
 
 Event payload shape:
 
@@ -131,13 +146,15 @@ Event payload shape:
 ├── backend/
 │   ├── app/
 │   │   ├── main.py             # FastAPI app: /health, POST /events
+│   │   ├── events.py           # GET /events: filters + pagination
 │   │   ├── config.py           # env-based settings
 │   │   ├── db.py               # SQLAlchemy engine + session
 │   │   ├── models.py           # events table model
 │   │   ├── kafka_producer.py   # publish events to Kafka
 │   │   └── kafka_consumer.py   # consume events into Postgres
 │   ├── tests/
-│   │   └── test_health.py
+│   │   ├── test_health.py
+│   │   └── test_events.py      # GET /events: filters, time range, pagination
 │   ├── requirements.txt
 │   └── Dockerfile
 ├── frontend/                   # React + Vite + TypeScript dashboard shell
@@ -148,9 +165,9 @@ Event payload shape:
 
 ## Milestone plan
 
-1. **Day 1 — Project scaffolding** (this PR): repo layout, Docker Compose
+1. **Day 1 — Project scaffolding** (PR #1, open): repo layout, Docker Compose
    stack, FastAPI + Kafka + Postgres skeleton, React dashboard shell, CI.
-2. **Event query API**: `GET /events` with filters (type, source, time
+2. **Event query API** (this PR): `GET /events` with filters (type, source, time
    range) and pagination, reading from Postgres.
 3. **Live dashboard feed**: event table in React, polling the query API,
    auto-refresh.
