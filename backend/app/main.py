@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from . import models  # noqa: F401  (imported so models register on Base)
 from .config import settings
 from .db import Base, engine
+from .aggregations import router as stats_router
 from .events import router as events_router
 from .kafka_producer import publish_event
 
@@ -31,6 +32,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)
 app.include_router(events_router)
+app.include_router(stats_router)
 
 
 class EventIn(BaseModel):

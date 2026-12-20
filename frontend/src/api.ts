@@ -38,3 +38,49 @@ export async function fetchEvents(filters: EventFilters = {}): Promise<EventsRes
   }
   return (await response.json()) as EventsResponse
 }
+
+export interface ByTypeCount {
+  event_type: string
+  count: number
+}
+
+export interface ByTypeResponse {
+  total: number
+  by_type: ByTypeCount[]
+}
+
+export async function fetchByType(): Promise<ByTypeResponse> {
+  const response = await fetch(`${API_URL}/stats/by-type`)
+  if (!response.ok) {
+    throw new Error(`Backend responded with ${response.status}`)
+  }
+  return (await response.json()) as ByTypeResponse
+}
+
+export interface ThroughputBucket {
+  bucket_start: string
+  count: number
+}
+
+export interface ThroughputResponse {
+  window_minutes: number
+  bucket_seconds: number
+  start: string
+  end: string
+  buckets: ThroughputBucket[]
+}
+
+export async function fetchThroughput(
+  windowMinutes: number,
+  bucketSeconds: number,
+): Promise<ThroughputResponse> {
+  const params = new URLSearchParams({
+    window_minutes: String(windowMinutes),
+    bucket_seconds: String(bucketSeconds),
+  })
+  const response = await fetch(`${API_URL}/stats/throughput?${params.toString()}`)
+  if (!response.ok) {
+    throw new Error(`Backend responded with ${response.status}`)
+  }
+  return (await response.json()) as ThroughputResponse
+}

@@ -114,6 +114,8 @@ npm run build
 | `GET`      | `/health` | Service status (no auth, no dependencies)|
 | `POST`     | `/events` | Publish an event to the `events` topic; returns `202` |
 | `GET`      | `/events` | List stored events, newest first, with filters and pagination |
+| `GET`      | `/stats/by-type` | Count stored events grouped by event type, most common first |
+| `GET`      | `/stats/throughput` | Events per time bucket over a recent window |
 | `GET`      | `/docs`   | Interactive Swagger UI                   |
 
 Query an event feed:
@@ -129,6 +131,17 @@ curl "http://localhost:8000/events?event_type=page_view&source=web&start=2026-12
 `GET /events` accepts `event_type`, `source`, `start` and `end` (ISO 8601)
 filters plus `limit` (1-100, default 50) and `offset` (default 0), and
 returns `{"events": [...], "total": N, "limit": 50, "offset": 0}`.
+
+`GET /stats/by-type` accepts optional `source`, `start`, and `end` filters
+and returns `{"total": N, "by_type": [{"event_type": "page_view", "count": 3}]}`,
+sorted most common first.
+
+`GET /stats/throughput` takes `window_minutes` (1-1440, default 60),
+`bucket_seconds` (one of 60, 300, 900, 3600; default 60), and an optional
+`source` filter. It returns the window and one bucket per interval, oldest
+first, with empty buckets included as `count: 0` so a chart draws a
+continuous series. Buckets are aligned to clock boundaries, and the counts
+are computed in SQL with `GROUP BY`.
 
 Event payload shape:
 
@@ -151,6 +164,24 @@ in `frontend/src/api.ts`; the feed component in
 `frontend/src/components/EventFeed.tsx`, covered by Vitest + Testing
 Library tests (`npm test` in `frontend/`).
 
+## Aggregations and charts
+
+The dashboard has an Aggregations section with two charts, both fed by
+endpoints that aggregate in SQL (`GROUP BY`) so the database does the
+counting:
+
+- **Events by type**: a horizontal bar chart of `GET /stats/by-type`, with
+  counts and the overall total.
+- **Throughput**: a bar chart of `GET /stats/throughput` over a selectable
+  window (last 15 minutes, last hour, last 6 hours). Bucket size adapts to
+  the window (60s, 60s, 300s); empty buckets show as zero-height bars.
+
+Both charts are plain SVG (no charting dependency), poll every 5 seconds
+with an auto-refresh checkbox to pause, and have a manual Refresh button.
+The components live in `frontend/src/components/StatsPanel.tsx`,
+`ByTypeChart.tsx`, and `ThroughputChart.tsx`, covered by Vitest + Testing
+Library tests.
+
 ```text
 .
 ├── docker-compose.yml          # kafka, postgres, backend, consumer, frontend
@@ -159,6 +190,7 @@ Library tests (`npm test` in `frontend/`).
 │   ├── app/
 │   │   ├── main.py             # FastAPI app: /health, POST /events
 │   │   ├── events.py           # GET /events: filters + pagination
+│   │   ├── aggregations.py     # GET /stats/by-type, /stats/throughput
 │   │   ├── config.py           # env-based settings
 │   │   ├── db.py               # SQLAlchemy engine + session
 │   │   ├── models.py           # events table model
@@ -166,14 +198,19 @@ Library tests (`npm test` in `frontend/`).
 │   │   └── kafka_consumer.py   # consume events into Postgres
 │   ├── tests/
 │   │   ├── test_health.py
-│   │   └── test_events.py      # GET /events: filters, time range, pagination
+│   │   ├── test_events.py      # GET /events: filters, time range, pagination
+│   │   └── test_aggregations.py  # /stats/by-type + /stats/throughput
 │   ├── requirements.txt
 │   └── Dockerfile
 ├── frontend/                   # React + Vite + TypeScript dashboard
 │   ├── src/App.tsx             # dashboard shell, shows backend status
-│   ├── src/api.ts              # typed client for GET /events
+│   ├── src/api.ts              # typed client for GET /events and /stats
 │   ├── src/components/EventFeed.tsx  # live event table, filters, polling
 │   ├── src/components/EventFeed.test.tsx
+│   ├── src/components/StatsPanel.tsx  # aggregations: charts, window, polling
+│   ├── src/components/ByTypeChart.tsx  # horizontal bar chart
+│   ├── src/components/ThroughputChart.tsx  # per-bucket bar chart
+│   ├── src/components/StatsPanel.test.tsx
 │   ├── src/api.test.ts
 │   ├── vitest.config.ts        # Vitest + jsdom test setup
 │   └── Dockerfile
@@ -188,8 +225,8 @@ Library tests (`npm test` in `frontend/`).
    range) and pagination, reading from Postgres.
 3. **Live dashboard feed** (this PR): event table in React, polling the
    query API, auto-refresh.
-4. **Aggregations and charts**: counts by event type and throughput over
-   time, computed in SQL, rendered as charts.
+4. **Aggregations and charts** (this PR): counts by event type and
+   throughput over time, computed in SQL, rendered as charts.
 5. **Event schemas**: per-type payload validation and schema versioning.
 6. **Seed data generator**: script that produces realistic events so the
    dashboard can be demoed without manual curl calls.

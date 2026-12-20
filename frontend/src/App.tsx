@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import EventFeed from './components/EventFeed'
+import StatsPanel from './components/StatsPanel'
 
 const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8000'
 
@@ -78,12 +79,9 @@ export default function App() {
           <EventFeed />
         </section>
 
-        <section className="card">
-          <h2>Throughput</h2>
-          <p className="muted">
-            Charts land in Milestone 4, once aggregations are computed from
-            stored events.
-          </p>
+        <section className="card card-wide">
+          <h2>Aggregations</h2>
+          <StatsPanel />
         </section>
       </main>
     </div>
