@@ -11,6 +11,7 @@ const pageOne: EventsResponse = {
       event_type: 'page_view',
       source: 'web',
       payload: { page: '/pricing' },
+      schema_version: 1,
       received_at: '2026-12-19T09:00:00Z',
     },
     {
@@ -18,6 +19,7 @@ const pageOne: EventsResponse = {
       event_type: 'purchase',
       source: 'mobile',
       payload: { amount: 49 },
+      schema_version: 1,
       received_at: '2026-12-19T09:01:00Z',
     },
   ],
@@ -61,6 +63,7 @@ describe('EventFeed', () => {
     expect(screen.getByText('page_view')).toBeInTheDocument()
     expect(screen.getByText('purchase')).toBeInTheDocument()
     expect(screen.getByText('{"page":"/pricing"}')).toBeInTheDocument()
+    expect(screen.getAllByText('v1')).toHaveLength(2)
     expect(screen.getByText('Showing 1–10 of 12')).toBeInTheDocument()
     expect(fetchMock).toHaveBeenCalledWith(
       expect.stringContaining('/events?limit=10&offset=0'),

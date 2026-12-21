@@ -24,6 +24,7 @@ class EventOut(BaseModel):
     event_type: str
     source: str
     payload: dict | None
+    schema_version: int = 1
     received_at: datetime | None
 
     @field_validator("received_at")

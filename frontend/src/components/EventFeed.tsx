@@ -137,6 +137,7 @@ export default function EventFeed() {
                 <th>Received</th>
                 <th>Event type</th>
                 <th>Source</th>
+                <th>Schema</th>
                 <th>Payload</th>
               </tr>
             </thead>
@@ -146,6 +147,7 @@ export default function EventFeed() {
                   <td>{formatTimestamp(event.received_at)}</td>
                   <td>{event.event_type}</td>
                   <td>{event.source}</td>
+                  <td>v{event.schema_version}</td>
                   <td>
                     <code>{formatPayload(event.payload)}</code>
                   </td>

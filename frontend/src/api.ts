@@ -7,6 +7,7 @@ export interface Event {
   event_type: string
   source: string
   payload: Record<string, unknown> | null
+  schema_version: number
   received_at: string | null
 }
 
