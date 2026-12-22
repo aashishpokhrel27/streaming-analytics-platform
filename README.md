@@ -1,2 +1,339 @@
-# streaming-analytics-platform
-Real-time streaming analytics platform: Kafka event ingestion, FastAPI processing, Postgres storage, React dashboard, Docker.
+# Streaming Analytics Platform
+
+A real-time streaming analytics platform: events flow in through Kafka, get
+processed by a FastAPI backend, land in Postgres, and show up on a React
+dashboard. Everything runs locally in Docker with free, open-source software
+only. No paid services, no cloud accounts needed.
+
+## Architecture
+
+```text
+                    +------------------+
+                    |  Event producers |
+                    |  (API clients,   |
+                    |   future sources)|
+                    +--------+---------+
+                             | POST /events
+                             v
+                    +------------------+        +------------------+
+                    |  FastAPI backend | -------> |  Kafka (KRaft)   |
+                    |  :8000           | publish  |  topic: events   |
+                    +--------+---------+          +--------+---------+
+                             |                             | consume
+                             |                             v
+                    +--------v---------+          +------------------+
+                    |  Postgres 16     | <------- |  Consumer worker |
+                    |  events table    |  store   |  (same backend   |
+                    +--------+---------+          |   image)         |
+                             |                     +------------------+
+                             | SQL
+                             v
+                    +------------------+
+                    |  React dashboard |
+                    |  :5173           |
+                    +------------------+
+```
+
+Flow: a client POSTs an event to the backend, the backend publishes it to
+the `events` Kafka topic, the consumer worker reads it back and stores it in
+the `events` table in Postgres, and the dashboard polls the query API and
+shows the newest events in a live table that refreshes every 5 seconds.
+
+## Tech stack
+
+| Layer    | Tech                                        |
+| -------- | ------------------------------------------- |
+| Ingestion| Apache Kafka 3.8 (KRaft mode, no Zookeeper) |
+| Backend  | Python 3.12, FastAPI, SQLAlchemy, kafka-python |
+| Storage  | Postgres 16                                 |
+| Frontend | React 18, Vite 5, TypeScript                |
+| Runtime  | Docker + Docker Compose                     |
+| CI       | GitHub Actions (ruff, pytest, npm build)    |
+
+## How to run locally
+
+Prerequisites: Docker and Docker Compose (v2).
+
+```bash
+# From the repo root, start the whole stack
+docker compose up -d --build
+
+# Check the backend is up
+curl http://localhost:8000/health
+
+# Send a test event
+curl -X POST http://localhost:8000/events \
+  -H "Content-Type: application/json" \
+  -d '{"event_type": "page_view", "source": "web", "payload": {"page": "/pricing"}}'
+
+# Stop everything (add -v to wipe the data volumes too)
+docker compose down
+```
+
+| Service  | URL                       |
+| -------- | ------------------------- |
+| Frontend | http://localhost:5173     |
+| Backend  | http://localhost:8000     |
+| Backend docs (Swagger) | http://localhost:8000/docs |
+| Kafka    | localhost:9092 (host) / kafka:9092 (inside Compose) |
+| Postgres | localhost:5432           |
+
+### Run the backend without Docker
+
+```bash
+cd backend
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp ../.env.example .env   # adjust DATABASE_URL / KAFKA_BOOTSTRAP_SERVERS
+uvicorn app.main:app --reload
+```
+
+### Run the frontend without Docker
+
+```bash
+cd frontend
+npm install
+npm run dev   # serves on http://localhost:5173
+```
+
+### Run the tests
+
+```bash
+cd backend
+pytest
+ruff check app tests
+cd ../frontend
+npm test
+npm run build
+```
+
+## API
+
+| Method     | Path      | Description                              |
+| ---------- | --------- | ---------------------------------------- |
+| `GET`      | `/health` | Service status (no auth, no dependencies)|
+| `POST`     | `/events` | Publish an event to the `events` topic; payload validated against its event schema, returns `202` |
+| `GET`      | `/events` | List stored events, newest first, with filters and pagination |
+| `GET`      | `/schemas` | List registered event schemas with their versions and JSON Schema |
+| `GET`      | `/schemas/{event_type}` | Schema versions for one event type |
+| `GET`      | `/stats/by-type` | Count stored events grouped by event type, most common first |
+| `GET`      | `/stats/throughput` | Events per time bucket over a recent window |
+| `GET`      | `/docs`   | Interactive Swagger UI                   |
+
+Query an event feed:
+
+```bash
+# All events, newest first
+curl http://localhost:8000/events
+
+# Only page views from the web, in a time window, second page of 10
+curl "http://localhost:8000/events?event_type=page_view&source=web&start=2026-12-17T00:00:00Z&end=2026-12-17T23:59:59Z&limit=10&offset=10"
+```
+
+`GET /events` accepts `event_type`, `source`, `start` and `end` (ISO 8601)
+filters plus `limit` (1-100, default 50) and `offset` (default 0), and
+returns `{"events": [...], "total": N, "limit": 50, "offset": 0}`.
+
+`GET /stats/by-type` accepts optional `source`, `start`, and `end` filters
+and returns `{"total": N, "by_type": [{"event_type": "page_view", "count": 3}]}`,
+sorted most common first.
+
+`GET /stats/throughput` takes `window_minutes` (1-1440, default 60),
+`bucket_seconds` (one of 60, 300, 900, 3600; default 60), and an optional
+`source` filter. It returns the window and one bucket per interval, oldest
+first, with empty buckets included as `count: 0` so a chart draws a
+continuous series. Buckets are aligned to clock boundaries, and the counts
+are computed in SQL with `GROUP BY`.
+
+Event payload shape:
+
+```json
+{
+  "event_type": "page_view",
+  "source": "web",
+  "schema_version": 1,
+  "payload": {"page": "/pricing"}
+}
+```
+
+`schema_version` is optional and defaults to 1. The payload is validated
+against the registered schema for its event type and version before
+anything is published (see [Event schemas](#event-schemas) below); a
+payload that does not match is rejected with `422` and a per-field error
+list, and an unregistered version of a known type is rejected with `422`
+naming the available versions. The consumer re-validates each message it
+reads from the topic, so a producer writing straight to Kafka cannot
+store a bad payload either. Each stored event keeps its `schema_version`,
+and `GET /events` returns it, so the dashboard can show which schema a
+payload follows.
+
+## Event schemas
+
+Registered event types and their payload schemas (all version 1 for now):
+
+| Event type | Required fields | Optional fields |
+| ---------- | --------------- | --------------- |
+| `page_view` | `page` (string) | `referrer`, `user_id` |
+| `click` | `element` (string) | `page`, `user_id` |
+| `purchase` | `order_id` (string), `amount` (number, >= 0) | `currency` (3-letter code, default `USD`), `items` (integer, >= 1) |
+| `signup` | `user_id` (string) | `plan`, `referral_code` |
+
+Rules:
+
+- Unknown fields are rejected, so a typo in a field name fails loudly
+  instead of silently storing a payload the dashboard misreads.
+- Defaults are filled in during validation: a `purchase` without
+  `currency` is stored with `"currency": "USD"`.
+- Event types with no registered schema are accepted as-is, so a new
+  producer is not blocked while its schema is being added. To register
+  one, add its payload model to `SCHEMA_REGISTRY` in
+  `backend/app/schemas.py`; a new version is a new model class, so old
+  payloads keep validating against the version they were sent with.
+- `GET /schemas` lists every registered type with its versions and JSON
+  Schema, so clients can discover the contract without reading the code:
+
+```bash
+curl http://localhost:8000/schemas/page_view
+```
+
+## Live dashboard feed
+
+The dashboard polls `GET /events` every 5 seconds and renders the newest
+events in a table (received time, event type, source, payload). The feed has
+text filters for event type and source, 10 events per page with Previous /
+Next pagination, an auto-refresh checkbox to pause polling, a manual
+Refresh button, and loading, empty, and error states. The API client lives
+in `frontend/src/api.ts`; the feed component in
+`frontend/src/components/EventFeed.tsx`, covered by Vitest + Testing
+Library tests (`npm test` in `frontend/`).
+
+## Aggregations and charts
+
+The dashboard has an Aggregations section with two charts, both fed by
+endpoints that aggregate in SQL (`GROUP BY`) so the database does the
+counting:
+
+- **Events by type**: a horizontal bar chart of `GET /stats/by-type`, with
+  counts and the overall total.
+- **Throughput**: a bar chart of `GET /stats/throughput` over a selectable
+  window (last 15 minutes, last hour, last 6 hours). Bucket size adapts to
+  the window (60s, 60s, 300s); empty buckets show as zero-height bars.
+
+Both charts are plain SVG (no charting dependency), poll every 5 seconds
+with an auto-refresh checkbox to pause, and have a manual Refresh button.
+The components live in `frontend/src/components/StatsPanel.tsx`,
+`ByTypeChart.tsx`, and `ThroughputChart.tsx`, covered by Vitest + Testing
+Library tests.
+
+## Seed data generator
+
+`backend/app/seed.py` generates realistic events (page views, clicks,
+purchases, signups) and sends them to the backend, so the dashboard can be
+demoed without manual curl calls. The mix is weighted like small-product
+traffic: about 55% page views, 25% clicks, 12% signups, 8% purchases, from
+a pool of real-looking pages, elements, plans, and currencies. Every
+payload is built from the registered Pydantic models in
+`backend/app/schemas.py`, so seeded events always pass the same
+validation real producers go through.
+
+```bash
+# With the stack up: 200 events at 20 per second
+python -m app.seed --count 200 --rate 20
+
+# Same events every time (reproducible demo)
+python -m app.seed --count 50 --seed 42
+
+# Only purchases, or print the events instead of sending them
+python -m app.seed --count 10 --types purchase
+python -m app.seed --count 10 --dry-run
+
+# Against a backend somewhere else (or set SEED_API_URL)
+python -m app.seed --api-url http://localhost:8000
+```
+
+Run it from `backend/` (or `docker compose --profile tools run --rm seed`
+for the one-shot Compose service, which targets the backend service by
+name). The script exits non-zero if the backend cannot be reached or any
+event is rejected. Tests live in `backend/tests/test_seed.py`: same seed
+gives the same events, every generated event passes schema validation,
+and the send path counts accepted vs. rejected responses.
+
+```text
+.
+├── docker-compose.yml          # kafka, postgres, backend, consumer, frontend
+├── .env.example                # local config template (copy to .env)
+├── backend/
+│   ├── app/
+│   │   ├── main.py             # FastAPI app: /health, POST /events
+│   │   ├── events.py           # GET /events: filters + pagination
+│   │   ├── schemas.py          # event schemas: registry, validation, GET /schemas
+│   │   ├── aggregations.py     # GET /stats/by-type, /stats/throughput
+│   │   ├── config.py           # env-based settings
+│   │   ├── db.py               # SQLAlchemy engine + session
+│   │   ├── models.py           # events table model
+│   │   ├── kafka_producer.py   # publish events to Kafka
+│   │   ├── kafka_consumer.py   # consume events into Postgres
+│   │   └── seed.py             # seed data generator: realistic demo events
+│   ├── tests/
+│   │   ├── test_health.py
+│   │   ├── test_events.py      # GET /events: filters, time range, pagination
+│   │   ├── test_schemas.py     # schema validation, versioning, GET /schemas
+│   │   ├── test_seed.py        # seed generator: determinism, validity, send path
+│   │   └── test_aggregations.py  # /stats/by-type + /stats/throughput
+│   ├── requirements.txt
+│   └── Dockerfile
+├── frontend/                   # React + Vite + TypeScript dashboard
+│   ├── src/App.tsx             # dashboard shell, shows backend status
+│   ├── src/api.ts              # typed client for GET /events and /stats
+│   ├── src/components/EventFeed.tsx  # live event table, filters, polling
+│   ├── src/components/EventFeed.test.tsx
+│   ├── src/components/StatsPanel.tsx  # aggregations: charts, window, polling
+│   ├── src/components/ByTypeChart.tsx  # horizontal bar chart
+│   ├── src/components/ThroughputChart.tsx  # per-bucket bar chart
+│   ├── src/components/StatsPanel.test.tsx
+│   ├── src/api.test.ts
+│   ├── vitest.config.ts        # Vitest + jsdom test setup
+│   └── Dockerfile
+└── .github/workflows/ci.yml    # backend ruff + pytest, frontend build
+```
+
+## Milestone plan
+
+1. **Day 1 — Project scaffolding** (PR #1, open): repo layout, Docker Compose
+   stack, FastAPI + Kafka + Postgres skeleton, React dashboard shell, CI.
+2. **Event query API** (this PR): `GET /events` with filters (type, source, time
+   range) and pagination, reading from Postgres.
+3. **Live dashboard feed** (this PR): event table in React, polling the
+   query API, auto-refresh.
+4. **Aggregations and charts** (this PR): counts by event type and
+   throughput over time, computed in SQL, rendered as charts.
+5. **Event schemas** (this PR): per-type payload validation and schema
+   versioning.
+6. **Seed data generator** (this PR): script that produces realistic
+   events so the dashboard can be demoed without manual curl calls.
+7. **Error handling**: dead-letter topic for events that fail to store,
+   retry handling in the consumer.
+8. **Integration tests**: end-to-end tests with testcontainers (real Kafka
+   and Postgres), coverage reporting.
+9. **Observability**: structured logging, a `/metrics` endpoint, basic
+   request timing.
+10. **Polish and docs**: production-oriented Compose notes, demo script,
+    final README pass.
+
+## What Day 1 includes
+
+- Docker Compose stack: Kafka (KRaft, no Zookeeper), Postgres 16, backend,
+  consumer worker, frontend. One command brings it all up.
+- FastAPI backend with a working `/health` endpoint and `POST /events`,
+  which publishes to Kafka.
+- Real Kafka producer and consumer modules (kafka-python), configured by
+  environment variables; the consumer persists events to Postgres.
+- SQLAlchemy `events` table model and database session wiring.
+- React + Vite + TypeScript dashboard shell that fetches the backend
+  `/health` endpoint and shows backend status.
+- Pytest coverage for the health endpoint, ruff linting, and a GitHub
+  Actions CI workflow covering backend and frontend.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
