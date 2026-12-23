@@ -55,6 +55,28 @@ def publish_event(
     )
 
 
+def publish_dead_letter(dead_letter: dict[str, Any]) -> None:
+    """Publish one dead-letter envelope to the DLQ topic.
+
+    The envelope is built by the consumer (see
+    :func:`app.kafka_consumer.build_dead_letter`): the original message,
+    the error that killed it, and where it came from, so a failed event
+    can be inspected and replayed instead of silently disappearing.
+    Raises kafka.errors.KafkaError if the broker does not acknowledge
+    the record within 10 seconds.
+    """
+    future = get_producer().send(
+        settings.kafka_dlq_topic, key="dead-letter", value=dead_letter
+    )
+    record = future.get(timeout=10)
+    logger.info(
+        "Published dead letter to topic=%s partition=%s offset=%s",
+        record.topic,
+        record.partition,
+        record.offset,
+    )
+
+
 def close_producer() -> None:
     """Flush and close the shared producer, if one was created."""
     global _producer

@@ -21,6 +21,13 @@ class Settings(BaseSettings):
     kafka_bootstrap_servers: str = "localhost:9092"
     kafka_topic: str = "events"
     kafka_consumer_group: str = "streaming-analytics"
+    # Topic for events that cannot be stored, even after retries.
+    kafka_dlq_topic: str = "events.dlq"
+    # How many times the consumer retries a transient store failure
+    # before sending the record to the dead-letter topic.
+    consumer_max_retries: int = 3
+    # Base delay in seconds before the first retry; doubles each attempt.
+    consumer_retry_backoff_seconds: float = 1.0
 
 
 settings = Settings()
