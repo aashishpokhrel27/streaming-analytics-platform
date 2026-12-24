@@ -1,0 +1,33 @@
+"""Environment-based settings for the backend.
+
+Every value can be overridden with an environment variable of the same name,
+or through a local `.env` file (see `.env.example` at the repo root).
+"""
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    app_name: str = "streaming-analytics-platform"
+    environment: str = "development"
+    host: str = "0.0.0.0"
+    port: int = 8000
+
+    database_url: str = (
+        "postgresql+psycopg://streaming:streaming@localhost:5432/streaming"
+    )
+    kafka_bootstrap_servers: str = "localhost:9092"
+    kafka_topic: str = "events"
+    kafka_consumer_group: str = "streaming-analytics"
+    # Topic for events that cannot be stored, even after retries.
+    kafka_dlq_topic: str = "events.dlq"
+    # How many times the consumer retries a transient store failure
+    # before sending the record to the dead-letter topic.
+    consumer_max_retries: int = 3
+    # Base delay in seconds before the first retry; doubles each attempt.
+    consumer_retry_backoff_seconds: float = 1.0
+
+
+settings = Settings()
