@@ -75,6 +75,7 @@ docker compose down
 | Frontend | http://localhost:5173     |
 | Backend  | http://localhost:8000     |
 | Backend docs (Swagger) | http://localhost:8000/docs |
+| Metrics (Prometheus) | http://localhost:8000/metrics |
 | Kafka    | localhost:9092 (host) / kafka:9092 (inside Compose) |
 | Postgres | localhost:5432           |
 
@@ -135,6 +136,7 @@ pytest tests -m "not integration"  # everything except them
 | `GET`      | `/schemas/{event_type}` | Schema versions for one event type |
 | `GET`      | `/stats/by-type` | Count stored events grouped by event type, most common first |
 | `GET`      | `/stats/throughput` | Events per time bucket over a recent window |
+| `GET`      | `/metrics` | Prometheus metrics: request counts and durations, pipeline counters, process stats |
 | `GET`      | `/docs`   | Interactive Swagger UI                   |
 
 Query an event feed:
@@ -329,6 +331,42 @@ go straight to the dead letter, transient failures retry with exponential
 backoff and then dead-letter, malformed messages are dead-lettered, and a
 dead-letter publish failure does not wedge the consumer.
 
+## Observability
+
+Every request and pipeline step is visible without attaching a debugger:
+
+- **Structured JSON logging.** All backend and consumer logs are one JSON
+  object per line (`timestamp`, `level`, `logger`, `message`, plus
+  fields). Key events carry structured fields: a stored event logs its
+  `event_id`, `event_type`, and Kafka `offset`; a dead letter logs its
+  `error_type` and `attempts`. Set the level with `LOG_LEVEL`
+  (`DEBUG`, `INFO`, `WARNING`, `ERROR`; default `INFO`).
+- **Request ids and timing.** Every response carries `X-Request-ID`
+  (echoes a caller-supplied id, otherwise a fresh UUID) and
+  `X-Process-Time` (handler duration in seconds), and every request
+  writes one structured log line with the method, path, status, and
+  `duration_ms`. The id is attached to all log lines written while the
+  request is handled, so one request's logs can be correlated.
+- **`GET /metrics`.** Prometheus exposition format, with the standard
+  process metrics plus:
+  - `http_requests_total{method, route, status}` and
+    `http_request_duration_seconds{method, route}` (the route label is
+    the route template, never the raw path, so path parameters cannot
+    explode the series count; `/metrics` itself is not counted, so a
+    scrape does not inflate the numbers);
+  - `events_published_total{event_type}`,
+    `events_stored_total{event_type}`, and
+    `events_dead_lettered_total{error_type}`, so the counters trace an
+    event from publish through storage or the dead-letter topic.
+
+```bash
+curl http://localhost:8000/metrics
+```
+
+Tests live in `backend/tests/test_observability.py`: response headers,
+counter and histogram deltas, the `/metrics` self-counting exclusion,
+the JSON formatter, and the structured request log line.
+
 ## Integration tests
 
 `backend/tests/test_integration.py` proves the whole pipeline against
@@ -368,6 +406,8 @@ state, so they run in file order.
 │   │   ├── events.py           # GET /events: filters + pagination
 │   │   ├── schemas.py          # event schemas: registry, validation, GET /schemas
 │   │   ├── aggregations.py     # GET /stats/by-type, /stats/throughput
+│   │   ├── observability.py    # /metrics, request timing + ids, pipeline counters
+│   │   ├── logging_config.py   # structured JSON logging
 │   │   ├── config.py           # env-based settings
 │   │   ├── db.py               # SQLAlchemy engine + session
 │   │   ├── models.py           # events table model
@@ -382,6 +422,7 @@ state, so they run in file order.
 │   │   ├── test_seed.py        # seed generator: determinism, validity, send path
 │   │   ├── test_error_handling.py  # consumer retries, dead-letter topic
 │   │   ├── test_aggregations.py  # /stats/by-type + /stats/throughput
+│   │   ├── test_observability.py  # JSON logs, /metrics, request timing, counters
 │   │   └── test_integration.py  # end-to-end: real Postgres + Kafka
 │   ├── requirements.txt
 │   └── Dockerfile
@@ -418,7 +459,7 @@ state, so they run in file order.
    fail to store, retry handling in the consumer.
 8. **Integration tests** (PR #8, open): end-to-end tests with testcontainers (real Kafka
    and Postgres), coverage reporting.
-9. **Observability**: structured logging, a `/metrics` endpoint, basic
+9. **Observability** (PR #9, open): structured logging, a `/metrics` endpoint, basic
    request timing.
 10. **Polish and docs**: production-oriented Compose notes, demo script,
     final README pass.

@@ -49,6 +49,7 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       KAFKA_TOPIC: events
       KAFKA_CONSUMER_GROUP: streaming-analytics
+      LOG_LEVEL: "INFO"
     ports:
       - "8000:8000"
     depends_on:
@@ -69,6 +70,7 @@ services:
       KAFKA_DLQ_TOPIC: events.dlq
       CONSUMER_MAX_RETRIES: "3"
       CONSUMER_RETRY_BACKOFF_SECONDS: "1"
+      LOG_LEVEL: "INFO"
     depends_on:
       postgres:
         condition: service_healthy

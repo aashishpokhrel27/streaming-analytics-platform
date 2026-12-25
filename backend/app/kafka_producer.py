@@ -7,6 +7,7 @@ from typing import Any
 from kafka import KafkaProducer
 
 from .config import settings
+from .observability import events_published_total
 
 logger = logging.getLogger(__name__)
 
@@ -46,12 +47,19 @@ def publish_event(
     }
     future = get_producer().send(settings.kafka_topic, key=event_type, value=message)
     record = future.get(timeout=10)
+    events_published_total.labels(event_type=event_type).inc()
     logger.info(
         "Published event type=%s to topic=%s partition=%s offset=%s",
         event_type,
         record.topic,
         record.partition,
         record.offset,
+        extra={
+            "event_type": event_type,
+            "topic": record.topic,
+            "partition": record.partition,
+            "offset": record.offset,
+        },
     )
 
 
