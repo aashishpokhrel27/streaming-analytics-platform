@@ -287,7 +287,12 @@ def test_full_pipeline_post_to_kafka_to_postgres(app_stack):
         "purchase",
     }
     by_type = {event["event_type"]: event for event in body["events"]}
-    assert by_type["purchase"]["payload"] == {"order_id": "ord-1", "amount": 49.99}
+    assert by_type["purchase"]["payload"] == {
+        "order_id": "ord-1",
+        "amount": 49.99,
+        # Validation fills in the default currency (see the schemas docs).
+        "currency": "USD",
+    }
     assert by_type["purchase"]["schema_version"] == 1
 
     response = client.get("/stats/by-type")
