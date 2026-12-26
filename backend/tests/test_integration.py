@@ -16,6 +16,7 @@ dead-letter test sends two bad messages straight to Kafka.
 """
 
 import json
+import logging
 import threading
 
 import docker
@@ -107,8 +108,16 @@ class KafkaContainer(DockerContainer):
 
 
 @pytest.fixture(scope="module")
-def stack():
-    """Start Postgres + Kafka once for the module, then stop them."""
+def stack(caplog):
+    """Start Postgres + Kafka once for the module, then stop them.
+
+    kafka-python logs its consumer activity (group join, assignment,
+    fetches) at DEBUG/INFO under the ``kafka`` loggers, which default to
+    WARNING and would otherwise be invisible when a consumer stalls, so
+    turn them up here: on a failure the captured log shows what the
+    consumer was actually doing instead of nothing.
+    """
+    caplog.set_level(logging.DEBUG, logger="kafka")
     postgres = PostgresContainer(
         POSTGRES_IMAGE,
         username="streaming",
