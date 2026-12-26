@@ -273,13 +273,22 @@ def test_full_pipeline_post_to_kafka_to_postgres(app_stack):
     assert response.status_code == 200
     body = response.json()
     assert body["total"] == 3
-    assert [event["event_type"] for event in body["events"]] == [
-        "purchase",
-        "click",
+    # Newest first by (received_at, id) is the ordering the API
+    # guarantees. It is not the publish order: the producer keys by
+    # event_type, so page_view and purchase land on partition 2 while
+    # click lands on partition 0, and the consumer stores partitions in
+    # fetch order. Assert the ordering contract and the contents, not
+    # the order the events happened to be published in.
+    keys = [(event["received_at"], event["id"]) for event in body["events"]]
+    assert keys == sorted(keys, reverse=True)
+    assert {event["event_type"] for event in body["events"]} == {
         "page_view",
-    ]
-    assert body["events"][0]["payload"] == {"order_id": "ord-1", "amount": 49.99}
-    assert body["events"][0]["schema_version"] == 1
+        "click",
+        "purchase",
+    }
+    by_type = {event["event_type"]: event for event in body["events"]}
+    assert by_type["purchase"]["payload"] == {"order_id": "ord-1", "amount": 49.99}
+    assert by_type["purchase"]["schema_version"] == 1
 
     response = client.get("/stats/by-type")
     assert response.status_code == 200
