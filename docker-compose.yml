@@ -16,6 +16,14 @@ services:
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
       KAFKA_NUM_PARTITIONS: 3
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      # Single-node cluster: the internal __consumer_offsets topic (and
+      # __transaction_state) default to replication factor 3, which one
+      # broker can never satisfy, so the group coordinator never becomes
+      # available and consumers hang on FindCoordinator with
+      # COORDINATOR_NOT_AVAILABLE. 1 is correct here; raise it if the
+      # cluster ever grows past one broker.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
     volumes:
       - kafka-data:/var/lib/kafka/data
     healthcheck:

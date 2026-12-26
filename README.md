@@ -420,6 +420,16 @@ the Confluent image (its start script sources `/etc/confluent/docker/*`).
 The broker binds host port 9092, as in Compose, so the advertised
 listener is known before the container starts.
 
+Both the Compose file and the test container set
+`KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1` (and the same for the
+transaction-state topic): the internal `__consumer_offsets` topic
+defaults to replication factor 3, which a one-broker cluster can never
+satisfy, so without it the group coordinator never becomes available
+and every consumer hangs on `FindCoordinator` with
+`COORDINATOR_NOT_AVAILABLE` while the producer keeps working. That is
+what the integration tests hit before this was set (CI run 51977899008:
+8,334 such responses across the run, zero records consumed).
+
 The readiness wait matches the log line KRaft-mode Kafka actually
 prints, `[KafkaRaftServer nodeId=1] Kafka Server started` (see
 `KAFKA_READY_PATTERN` in `test_integration.py`). The Zookeeper-era line

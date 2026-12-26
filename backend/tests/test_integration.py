@@ -95,6 +95,15 @@ class KafkaContainer(DockerContainer):
         self.with_env("CLUSTER_ID", KAFKA_CLUSTER_ID)
         self.with_env("KAFKA_NUM_PARTITIONS", "3")
         self.with_env("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "true")
+        # Single-node cluster: the internal __consumer_offsets topic (and
+        # __transaction_state) default to replication factor 3, which one
+        # broker can never satisfy, so the group coordinator never becomes
+        # available and consumers hang on FindCoordinator with
+        # COORDINATOR_NOT_AVAILABLE (8,334 such responses in CI run
+        # 51977899008 before this was set). 1 is correct here; raise it
+        # if the cluster ever grows past one broker.
+        self.with_env("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "1")
+        self.with_env("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
 
     def get_bootstrap_server(self) -> str:
         return f"localhost:{KAFKA_HOST_PORT}"
