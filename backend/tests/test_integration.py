@@ -108,16 +108,19 @@ class KafkaContainer(DockerContainer):
 
 
 @pytest.fixture(scope="module")
-def stack(caplog):
+def stack():
     """Start Postgres + Kafka once for the module, then stop them.
 
     kafka-python logs its consumer activity (group join, assignment,
     fetches) at DEBUG/INFO under the ``kafka`` loggers, which default to
     WARNING and would otherwise be invisible when a consumer stalls, so
     turn them up here: on a failure the captured log shows what the
-    consumer was actually doing instead of nothing.
+    consumer was actually doing instead of nothing. (Plain logging, not
+    the ``caplog`` fixture, which is function-scoped and cannot be used
+    in a module-scoped fixture.)
     """
-    caplog.set_level(logging.DEBUG, logger="kafka")
+    kafka_logger = logging.getLogger("kafka")
+    kafka_logger.setLevel(logging.DEBUG)
     postgres = PostgresContainer(
         POSTGRES_IMAGE,
         username="streaming",
@@ -134,6 +137,7 @@ def stack(caplog):
     }
     kafka.stop()
     postgres.stop()
+    kafka_logger.setLevel(logging.WARNING)
 
 
 @pytest.fixture(scope="module")
