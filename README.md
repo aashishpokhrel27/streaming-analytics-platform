@@ -48,7 +48,7 @@ shows the newest events in a live table that refreshes every 5 seconds.
 | Storage  | Postgres 16                                 |
 | Frontend | React 18, Vite 5, TypeScript                |
 | Runtime  | Docker + Docker Compose                     |
-| CI       | GitHub Actions (ruff, pytest, coverage, npm build) |
+| CI       | GitHub Actions (ruff, pytest, coverage, npm build, Compose validation) |
 
 ## How to run locally
 
@@ -68,6 +68,14 @@ curl -X POST http://localhost:8000/events \
 
 # Stop everything (add -v to wipe the data volumes too)
 docker compose down
+```
+
+For the guided version — start the stack, wait for the backend, seed demo
+data, and print the URLs — run the demo script instead (see
+[Demo script](#demo-script)):
+
+```bash
+./scripts/demo.sh up
 ```
 
 | Service  | URL                       |
@@ -280,6 +288,27 @@ event is rejected. Tests live in `backend/tests/test_seed.py`: same seed
 gives the same events, every generated event passes schema validation,
 and the send path counts accepted vs. rejected responses.
 
+## Demo script
+
+`scripts/demo.sh` is the one-command way to show the platform working:
+
+```bash
+./scripts/demo.sh up      # start the stack, wait for the backend, seed data
+./scripts/demo.sh status  # stack state, backend health, events by type
+./scripts/demo.sh down    # stop the stack, keep the data volumes
+./scripts/demo.sh clean   # stop the stack and wipe the data volumes
+```
+
+`up` builds and starts the Compose stack, polls `GET /health` until the
+backend answers (up to 90 seconds, override with
+`HEALTH_TIMEOUT_SECONDS`), then runs the one-shot `seed` service (200
+events at 20 per second) and prints the dashboard, API docs, and metrics
+URLs plus the seeded event counts. It runs from the repo root no matter
+where you call it from, and exits non-zero with a pointer to the backend
+logs if the backend never becomes healthy. `down` and `clean` are thin
+wrappers over `docker compose down` (with `-v` for `clean`), so the data
+volumes survive a plain stop and are only wiped when asked for.
+
 ## Error handling
 
 The consumer never drops a record silently. When an event cannot be
@@ -391,6 +420,14 @@ the Confluent image (its start script sources `/etc/confluent/docker/*`).
 The broker binds host port 9092, as in Compose, so the advertised
 listener is known before the container starts.
 
+The readiness wait matches the log line KRaft-mode Kafka actually
+prints, `[KafkaRaftServer nodeId=1] Kafka Server started` (see
+`KAFKA_READY_PATTERN` in `test_integration.py`). The Zookeeper-era line
+`[KafkaServer id=1] started` never appears in KRaft mode, so waiting for
+it timed the tests out at setup even though the broker was up; a unit
+test in `test_kafka_wait.py` pins the pattern against the real KRaft
+line without needing Docker.
+
 The tests need a Docker daemon and skip cleanly without one, so they run
 in CI on every pull request and stay out of the way on machines without
 Docker. They share one stack for the module and build on each other's
@@ -399,10 +436,17 @@ state, so they run in file order.
 ```text
 .
 ├── docker-compose.yml          # kafka, postgres, backend, consumer, frontend
+├── docker-compose.prod.yml     # production overrides: restart, limits,
+│                               # log rotation, localhost-only ports
+├── docs/
+│   └── production.md           # production checklist: secrets, exposure,
+│                               # scaling, retention, backups, monitoring
+├── scripts/
+│   └── demo.sh                 # demo: up, status, down, clean
 ├── .env.example                # local config template (copy to .env)
 ├── backend/
 │   ├── app/
-│   │   ├── main.py             # FastAPI app: /health, POST /events
+│   │   ├── main.py             # FastAPI app: routes, middleware, lifespan
 │   │   ├── events.py           # GET /events: filters + pagination
 │   │   ├── schemas.py          # event schemas: registry, validation, GET /schemas
 │   │   ├── aggregations.py     # GET /stats/by-type, /stats/throughput
@@ -423,6 +467,7 @@ state, so they run in file order.
 │   │   ├── test_error_handling.py  # consumer retries, dead-letter topic
 │   │   ├── test_aggregations.py  # /stats/by-type + /stats/throughput
 │   │   ├── test_observability.py  # JSON logs, /metrics, request timing, counters
+│   │   ├── test_kafka_wait.py  # Kafka readiness pattern vs the KRaft log line
 │   │   └── test_integration.py  # end-to-end: real Postgres + Kafka
 │   ├── requirements.txt
 │   └── Dockerfile
@@ -438,22 +483,42 @@ state, so they run in file order.
 │   ├── src/api.test.ts
 │   ├── vitest.config.ts        # Vitest + jsdom test setup
 │   └── Dockerfile
-└── .github/workflows/ci.yml    # backend ruff + pytest, frontend build
+└── .github/workflows/ci.yml    # backend ruff + pytest, frontend build,
+                                # Compose validation
 ```
+
+## Production notes
+
+The base Compose file is a local demo setup: every port is published on
+all interfaces and the database password is the placeholder from
+`.env.example`. Before running the stack anywhere else, read
+[docs/production.md](docs/production.md) and start it with the
+production overrides:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+```
+
+The overrides add restart policies, CPU/memory limits, log rotation,
+localhost-only port bindings, and a backend healthcheck. The doc covers
+the rest of the checklist: real secrets in a `.env` file, keeping the API
+behind a reverse proxy with TLS (there is no authentication on the API),
+scaling the consumer, Kafka retention, Postgres backups, and what to
+monitor on `/metrics`.
 
 ## Milestone plan
 
 1. **Day 1 — Project scaffolding** (PR #1, open): repo layout, Docker Compose
    stack, FastAPI + Kafka + Postgres skeleton, React dashboard shell, CI.
-2. **Event query API** (this PR): `GET /events` with filters (type, source, time
+2. **Event query API** (PR #2, open): `GET /events` with filters (type, source, time
    range) and pagination, reading from Postgres.
-3. **Live dashboard feed** (this PR): event table in React, polling the
+3. **Live dashboard feed** (PR #3, open): event table in React, polling the
    query API, auto-refresh.
-4. **Aggregations and charts** (this PR): counts by event type and
+4. **Aggregations and charts** (PR #4, open): counts by event type and
    throughput over time, computed in SQL, rendered as charts.
-5. **Event schemas** (this PR): per-type payload validation and schema
+5. **Event schemas** (PR #5, open): per-type payload validation and schema
    versioning.
-6. **Seed data generator** (this PR): script that produces realistic
+6. **Seed data generator** (PR #6, open): script that produces realistic
    events so the dashboard can be demoed without manual curl calls.
 7. **Error handling** (PR #7, open): dead-letter topic for events that
    fail to store, retry handling in the consumer.
@@ -461,7 +526,7 @@ state, so they run in file order.
    and Postgres), coverage reporting.
 9. **Observability** (PR #9, open): structured logging, a `/metrics` endpoint, basic
    request timing.
-10. **Polish and docs**: production-oriented Compose notes, demo script,
+10. **Polish and docs** (this PR): production-oriented Compose notes, demo script,
     final README pass.
 
 ## What Day 1 includes

@@ -34,6 +34,13 @@ from app.models import Event
 
 POSTGRES_IMAGE = "postgres:16"
 KAFKA_IMAGE = "apache/kafka:3.8.0"
+# Log line the broker prints once it is ready to accept clients. KRaft-mode
+# Kafka logs "[KafkaRaftServer nodeId=1] Kafka Server started"; the
+# Zookeeper-era "[KafkaServer id=1] started" line never appears, so waiting
+# for it times out after 180s even though the broker is up (CI runs
+# 51625777250 and 51815654034: 71 passed, 4 errors, all 4 integration
+# tests failing at setup on the wait).
+KAFKA_READY_PATTERN = r".*Kafka Server started.*"
 # The broker advertises this address to clients, so the host port must be
 # known before the container starts; bind it fixed (Compose does the same
 # with 9092:9092). Nothing else listens on 9092 on a CI runner.
@@ -93,7 +100,7 @@ class KafkaContainer(DockerContainer):
 
     def start(self, timeout: int = 180) -> "KafkaContainer":
         super().start()
-        LogMessageWaitStrategy(r".*\[KafkaServer id=\d+\] started.*").with_startup_timeout(
+        LogMessageWaitStrategy(KAFKA_READY_PATTERN).with_startup_timeout(
             timeout
         ).wait_until_ready(self)
         return self
