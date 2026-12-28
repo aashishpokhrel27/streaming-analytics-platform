@@ -26,18 +26,26 @@ only. No paid services, no cloud accounts needed.
                     |  events table    |  store   |  (same backend   |
                     +--------+---------+          |   image)         |
                              |                     +------------------+
-                             | SQL
-                             v
-                    +------------------+
-                    |  React dashboard |
-                    |  :5173           |
-                    +------------------+
+                             | SQL                       |
+                             v                           | export job
+                    +------------------+                 | (one-shot)
+                    |  React dashboard |                 v
+                    |  :5173           |          +------------------+
+                    +------------------+          |  Apache Iceberg  |
+                                            |  analytics.events|
+                                            |  (local warehouse,|
+                                            |   Parquet files) |
+                                            +------------------+
 ```
 
 Flow: a client POSTs an event to the backend, the backend publishes it to
 the `events` Kafka topic, the consumer worker reads it back and stores it in
 the `events` table in Postgres, and the dashboard polls the query API and
 shows the newest events in a live table that refreshes every 5 seconds.
+Stored events can be archived to an Apache Iceberg table with the
+one-shot export job (see [Apache Iceberg sink](#apache-iceberg-sink)),
+so the event history is queryable as a partitioned Parquet lake table
+as well as in Postgres.
 
 ## Tech stack
 
@@ -45,7 +53,7 @@ shows the newest events in a live table that refreshes every 5 seconds.
 | -------- | ------------------------------------------- |
 | Ingestion| Apache Kafka 3.8 (KRaft mode, no Zookeeper) |
 | Backend  | Python 3.12, FastAPI, SQLAlchemy, kafka-python |
-| Storage  | Postgres 16                                 |
+| Storage  | Postgres 16, Apache Iceberg 0.12 (PyIceberg, local filesystem warehouse) |
 | Frontend | React 18, Vite 5, TypeScript                |
 | Runtime  | Docker + Docker Compose                     |
 | CI       | GitHub Actions (ruff, pytest, coverage, npm build, Compose validation) |
@@ -288,6 +296,56 @@ event is rejected. Tests live in `backend/tests/test_seed.py`: same seed
 gives the same events, every generated event passes schema validation,
 and the send path counts accepted vs. rejected responses.
 
+## Apache Iceberg sink
+
+The hot path (Kafka to Postgres) is for live queries; the Iceberg sink
+is the cold-storage side. `backend/app/iceberg_sink.py` writes stored
+events to an `analytics.events` Iceberg table in a local filesystem
+warehouse, and `backend/app/iceberg_export.py` is the one-shot job
+that copies every row of the Postgres `events` table into it:
+
+```bash
+# With the stack up (writes to the iceberg-warehouse volume)
+docker compose --profile tools run --rm export-iceberg
+
+# Or locally, from backend/ (writes to ./data/iceberg-warehouse)
+python -m app.iceberg_export
+```
+
+The table mirrors the Postgres `events` table: `id`, `event_type`,
+`source`, `payload` (the validated payload serialized to a JSON
+string, so one column covers every payload shape), `schema_version`,
+and `received_at`. It is partitioned by `day(received_at)` and
+`event_type`, so a query for one day or one type reads only the files
+it needs, and every append creates a new snapshot, so the table keeps
+its history.
+
+No extra service is needed: PyIceberg writes the Parquet data files
+and Iceberg metadata under the warehouse directory, with a SQL catalog
+backed by a SQLite database next to it (`catalog.db`). Point
+`ICEBERG_WAREHOUSE_PATH` at shared storage (S3, GCS, ADLS) and swap the
+catalog URI to run the same table against a remote warehouse; the table
+definition does not change. A query engine that reads Iceberg (Spark,
+Trino, DuckDB) can then query the archive directly.
+
+Two things to know about the export as it stands:
+
+- It is append-only and has no watermark: running it twice exports
+  every row twice. Run it against a fresh warehouse, or delete the
+  warehouse between runs, when exact-once counts matter. An
+  incremental export (only rows with `id` past the last exported one)
+  is the natural next step.
+- The export only reads what the consumer already stored, and never
+  touches Kafka, so a failed export cannot lose or duplicate live
+  events.
+
+Tests live in `backend/tests/test_iceberg_sink.py`: table creation
+with the schema and partition spec, append and read-back round trips,
+empty-append and double-append behavior, Parquet files landing in the
+day partitions, and the export job against an in-memory database. The
+tests need the `pyiceberg-core` extra (a Rust extension PyIceberg uses
+for partition transforms such as `day`); it is in `requirements.txt`.
+
 ## Demo script
 
 `scripts/demo.sh` is the one-command way to show the platform working:
@@ -445,7 +503,8 @@ state, so they run in file order.
 
 ```text
 .
-├── docker-compose.yml          # kafka, postgres, backend, consumer, frontend
+├── docker-compose.yml          # kafka, postgres, backend, consumer, frontend,
+│                               # seed + Iceberg export one-shot services
 ├── docker-compose.prod.yml     # production overrides: restart, limits,
 │                               # log rotation, localhost-only ports
 ├── docs/
@@ -468,6 +527,9 @@ state, so they run in file order.
 │   │   ├── kafka_producer.py   # publish events to Kafka
 │   │   ├── kafka_consumer.py   # consume events into Postgres, with
 │   │   │                       # retries and a dead-letter topic
+│   │   ├── iceberg_sink.py     # Apache Iceberg sink: analytics.events
+│   │   │                       # table (day + event_type partitions)
+│   │   ├── iceberg_export.py   # one-shot export: Postgres -> Iceberg
 │   │   └── seed.py             # seed data generator: realistic demo events
 │   ├── tests/
 │   │   ├── test_health.py
@@ -478,6 +540,7 @@ state, so they run in file order.
 │   │   ├── test_aggregations.py  # /stats/by-type + /stats/throughput
 │   │   ├── test_observability.py  # JSON logs, /metrics, request timing, counters
 │   │   ├── test_kafka_wait.py  # Kafka readiness pattern vs the KRaft log line
+│   │   ├── test_iceberg_sink.py  # Iceberg table, append/read, export job
 │   │   └── test_integration.py  # end-to-end: real Postgres + Kafka
 │   ├── requirements.txt
 │   └── Dockerfile
@@ -536,8 +599,12 @@ monitor on `/metrics`.
    and Postgres), coverage reporting.
 9. **Observability** (PR #9, open): structured logging, a `/metrics` endpoint, basic
    request timing.
-10. **Polish and docs** (this PR): production-oriented Compose notes, demo script,
+10. **Polish and docs** (PR #10, open): production-oriented Compose notes, demo script,
     final README pass.
+11. **Apache Iceberg sink** (this PR, skill-gap milestone): export stored
+    events from Postgres to an `analytics.events` Iceberg table in a local
+    filesystem warehouse (PyIceberg, SQL catalog on SQLite), partitioned by
+    day and event type, with a one-shot export job and tests.
 
 ## What Day 1 includes
 

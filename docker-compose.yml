@@ -58,8 +58,13 @@ services:
       KAFKA_TOPIC: events
       KAFKA_CONSUMER_GROUP: streaming-analytics
       LOG_LEVEL: "INFO"
+      # Apache Iceberg sink: local warehouse for the exported events
+      # table (app.iceberg_sink); the export job writes to this volume.
+      ICEBERG_WAREHOUSE_PATH: /data/iceberg-warehouse
     ports:
       - "8000:8000"
+    volumes:
+      - iceberg-warehouse:/data/iceberg-warehouse
     depends_on:
       postgres:
         condition: service_healthy
@@ -114,6 +119,24 @@ services:
       backend:
         condition: service_started
 
+  # One-shot Iceberg export (not started by `docker compose up`).
+  # Archives every stored event from Postgres to the Iceberg table:
+  #   docker compose --profile tools run --rm export-iceberg
+  export-iceberg:
+    build: ./backend
+    profiles: ["tools"]
+    command: python -m app.iceberg_export
+    environment:
+      DATABASE_URL: postgresql+psycopg://streaming:streaming@postgres:5432/streaming
+      ICEBERG_WAREHOUSE_PATH: /data/iceberg-warehouse
+      LOG_LEVEL: "INFO"
+    volumes:
+      - iceberg-warehouse:/data/iceberg-warehouse
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   kafka-data:
   postgres-data:
+  iceberg-warehouse:

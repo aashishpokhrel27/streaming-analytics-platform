@@ -100,7 +100,11 @@ if it becomes one, the fix is a bigger instance or a read replica for
   docker compose exec postgres pg_dump -U streaming streaming > backup.sql
   ```
 
-- `docker compose down -v` wipes both volumes. The demo script's `clean`
+- The Iceberg warehouse lives in the named `iceberg-warehouse` volume
+  (Parquet data files plus the SQLite catalog). It is the long-term
+  archive, so back it up with the Postgres volume; restoring Postgres
+  without it loses the exported history, not the live events.
+- `docker compose down -v` wipes all the data volumes. The demo script's `clean`
   command does exactly that on purpose; never run it against data you
   want to keep.
 

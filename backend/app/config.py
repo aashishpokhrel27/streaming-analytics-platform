@@ -31,5 +31,13 @@ class Settings(BaseSettings):
     # Base delay in seconds before the first retry; doubles each attempt.
     consumer_retry_backoff_seconds: float = 1.0
 
+    # Apache Iceberg sink (app.iceberg_sink): local filesystem warehouse
+    # for the exported events table. In Compose this is a named volume
+    # mounted at /data/iceberg-warehouse; locally it is a directory
+    # under the repo (gitignored).
+    iceberg_warehouse_path: str = "./data/iceberg-warehouse"
+    iceberg_namespace: str = "analytics"
+    iceberg_table: str = "events"
+
 
 settings = Settings()

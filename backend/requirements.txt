@@ -6,6 +6,12 @@ kafka-python==3.0.13
 pydantic-settings==2.7.0
 prometheus_client==0.21.0
 httpx==0.28.1
+# Apache Iceberg sink (app.iceberg_sink): PyIceberg writes the Parquet
+# data files and Iceberg metadata; pyarrow is its table format. The
+# pyiceberg-core extra (Rust extension) is required for partition
+# transforms such as day(received_at).
+pyiceberg[pyiceberg-core]==0.12.0
+pyarrow==27.0.0
 pytest==8.3.4
 pytest-cov==7.1.0
 ruff==0.8.4
