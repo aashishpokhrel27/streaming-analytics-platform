@@ -83,6 +83,24 @@ services:
     depends_on:
       - backend
 
+  # One-shot seed data generator (not started by `docker compose up`).
+  # Run it after the stack is up to fill the dashboard with demo traffic:
+  #   docker compose --profile tools run --rm seed
+  # Pass extra flags after the service name, e.g.:
+  #   docker compose --profile tools run --rm seed --count 500 --rate 50
+  seed:
+    build: ./backend
+    profiles: ["tools"]
+    command: python -m app.seed --count 200 --rate 20 --api-url http://backend:8000
+    environment:
+      DATABASE_URL: postgresql+psycopg://streaming:streaming@postgres:5432/streaming
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: events
+      KAFKA_CONSUMER_GROUP: streaming-analytics
+    depends_on:
+      backend:
+        condition: service_started
+
 volumes:
   kafka-data:
   postgres-data:

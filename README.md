@@ -225,6 +225,39 @@ The components live in `frontend/src/components/StatsPanel.tsx`,
 `ByTypeChart.tsx`, and `ThroughputChart.tsx`, covered by Vitest + Testing
 Library tests.
 
+## Seed data generator
+
+`backend/app/seed.py` generates realistic events (page views, clicks,
+purchases, signups) and sends them to the backend, so the dashboard can be
+demoed without manual curl calls. The mix is weighted like small-product
+traffic: about 55% page views, 25% clicks, 12% signups, 8% purchases, from
+a pool of real-looking pages, elements, plans, and currencies. Every
+payload is built from the registered Pydantic models in
+`backend/app/schemas.py`, so seeded events always pass the same
+validation real producers go through.
+
+```bash
+# With the stack up: 200 events at 20 per second
+python -m app.seed --count 200 --rate 20
+
+# Same events every time (reproducible demo)
+python -m app.seed --count 50 --seed 42
+
+# Only purchases, or print the events instead of sending them
+python -m app.seed --count 10 --types purchase
+python -m app.seed --count 10 --dry-run
+
+# Against a backend somewhere else (or set SEED_API_URL)
+python -m app.seed --api-url http://localhost:8000
+```
+
+Run it from `backend/` (or `docker compose --profile tools run --rm seed`
+for the one-shot Compose service, which targets the backend service by
+name). The script exits non-zero if the backend cannot be reached or any
+event is rejected. Tests live in `backend/tests/test_seed.py`: same seed
+gives the same events, every generated event passes schema validation,
+and the send path counts accepted vs. rejected responses.
+
 ```text
 .
 ├── docker-compose.yml          # kafka, postgres, backend, consumer, frontend
@@ -239,11 +272,13 @@ Library tests.
 │   │   ├── db.py               # SQLAlchemy engine + session
 │   │   ├── models.py           # events table model
 │   │   ├── kafka_producer.py   # publish events to Kafka
-│   │   └── kafka_consumer.py   # consume events into Postgres
+│   │   ├── kafka_consumer.py   # consume events into Postgres
+│   │   └── seed.py             # seed data generator: realistic demo events
 │   ├── tests/
 │   │   ├── test_health.py
 │   │   ├── test_events.py      # GET /events: filters, time range, pagination
 │   │   ├── test_schemas.py     # schema validation, versioning, GET /schemas
+│   │   ├── test_seed.py        # seed generator: determinism, validity, send path
 │   │   └── test_aggregations.py  # /stats/by-type + /stats/throughput
 │   ├── requirements.txt
 │   └── Dockerfile
@@ -274,8 +309,8 @@ Library tests.
    throughput over time, computed in SQL, rendered as charts.
 5. **Event schemas** (this PR): per-type payload validation and schema
    versioning.
-6. **Seed data generator**: script that produces realistic events so the
-   dashboard can be demoed without manual curl calls.
+6. **Seed data generator** (this PR): script that produces realistic
+   events so the dashboard can be demoed without manual curl calls.
 7. **Error handling**: dead-letter topic for events that fail to store,
    retry handling in the consumer.
 8. **Integration tests**: end-to-end tests with testcontainers (real Kafka
