@@ -163,7 +163,10 @@ payload that does not match is rejected with `422` and a per-field error
 list, and an unregistered version of a known type is rejected with `422`
 naming the available versions. The consumer re-validates each message it
 reads from the topic, so a producer writing straight to Kafka cannot
-store a bad payload either. Each stored event keeps its `schema_version`,
+store a bad payload either. A message that cannot be stored is retried
+when the failure looks transient, and otherwise sent to the dead-letter
+topic (see [Error handling](#error-handling)); nothing is dropped
+silently. Each stored event keeps its `schema_version`,
 and `GET /events` returns it, so the dashboard can show which schema a
 payload follows.
 
@@ -258,6 +261,57 @@ event is rejected. Tests live in `backend/tests/test_seed.py`: same seed
 gives the same events, every generated event passes schema validation,
 and the send path counts accepted vs. rejected responses.
 
+## Error handling
+
+The consumer never drops a record silently. When an event cannot be
+stored, what happens depends on why it failed:
+
+| Failure | Handling |
+| ------- | -------- |
+| Permanent: payload fails schema validation, unknown schema version, message is not valid JSON or not an object, message has no `event_type` | Sent straight to the dead-letter topic, no retries |
+| Transient: the database is unreachable, or any other unexpected error | Retried up to 3 times with exponential backoff (1s, 2s, 4s), then sent to the dead-letter topic |
+| Even the dead-letter publish fails | Logged as an error; the consumer moves on so one bad record cannot wedge it |
+
+The dead-letter topic is `events.dlq` (auto-created by the broker, since
+topic auto-creation is on). Each dead letter is an envelope with the
+original message untouched, so the event can be inspected and replayed,
+plus where it came from and why it failed:
+
+```json
+{
+  "original_message": {"event_type": "purchase", "payload": {"amount": -5}},
+  "error_type": "ValidationError",
+  "error": "1 validation error for PurchasePayloadV1 ...",
+  "source_topic": "events",
+  "source_partition": 0,
+  "source_offset": 42,
+  "attempts": 0,
+  "failed_at": "2026-12-23T16:00:00.123456+00:00"
+}
+```
+
+`attempts` counts retries performed, so it is 0 for a permanent failure
+and 3 when a transient failure exhausted the retries. Inspect the topic
+with the Kafka console consumer:
+
+```bash
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic events.dlq --from-beginning
+```
+
+Offsets are committed manually, one record at a time, only after the
+record has been stored or dead-lettered. A crash mid-retry therefore
+replays the record instead of losing it, and a handled record is never
+replayed.
+
+Tune the behavior with environment variables (`KAFKA_DLQ_TOPIC`,
+`CONSUMER_MAX_RETRIES`, `CONSUMER_RETRY_BACKOFF_SECONDS`, all in
+`.env.example` and set for the consumer service in `docker-compose.yml`).
+Tests live in `backend/tests/test_error_handling.py`: permanent failures
+go straight to the dead letter, transient failures retry with exponential
+backoff and then dead-letter, malformed messages are dead-lettered, and a
+dead-letter publish failure does not wedge the consumer.
+
 ```text
 .
 ├── docker-compose.yml          # kafka, postgres, backend, consumer, frontend
@@ -272,13 +326,15 @@ and the send path counts accepted vs. rejected responses.
 │   │   ├── db.py               # SQLAlchemy engine + session
 │   │   ├── models.py           # events table model
 │   │   ├── kafka_producer.py   # publish events to Kafka
-│   │   ├── kafka_consumer.py   # consume events into Postgres
+│   │   ├── kafka_consumer.py   # consume events into Postgres, with
+│   │   │                       # retries and a dead-letter topic
 │   │   └── seed.py             # seed data generator: realistic demo events
 │   ├── tests/
 │   │   ├── test_health.py
 │   │   ├── test_events.py      # GET /events: filters, time range, pagination
 │   │   ├── test_schemas.py     # schema validation, versioning, GET /schemas
 │   │   ├── test_seed.py        # seed generator: determinism, validity, send path
+│   │   ├── test_error_handling.py  # consumer retries, dead-letter topic
 │   │   └── test_aggregations.py  # /stats/by-type + /stats/throughput
 │   ├── requirements.txt
 │   └── Dockerfile
@@ -311,8 +367,8 @@ and the send path counts accepted vs. rejected responses.
    versioning.
 6. **Seed data generator** (this PR): script that produces realistic
    events so the dashboard can be demoed without manual curl calls.
-7. **Error handling**: dead-letter topic for events that fail to store,
-   retry handling in the consumer.
+7. **Error handling** (PR #7, open): dead-letter topic for events that
+   fail to store, retry handling in the consumer.
 8. **Integration tests**: end-to-end tests with testcontainers (real Kafka
    and Postgres), coverage reporting.
 9. **Observability**: structured logging, a `/metrics` endpoint, basic
