@@ -96,3 +96,89 @@ button {
 button:hover {
   background: #eef1f3;
 }
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.card-wide {
+  grid-column: 1 / -1;
+}
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.filters label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.85rem;
+  color: #5a636d;
+}
+
+.filters input {
+  padding: 0.4rem 0.6rem;
+  border: 1px solid #c3ccd3;
+  border-radius: 6px;
+  font: inherit;
+  color: #1a1d21;
+}
+
+.filters button {
+  margin-top: 0;
+}
+
+.auto-refresh {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-bottom: 0.75rem;
+  font-size: 0.9rem;
+  color: #5a636d;
+}
+
+.events-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+.events-table th,
+.events-table td {
+  text-align: left;
+  padding: 0.5rem 0.5rem;
+  border-bottom: 1px solid #e6eaed;
+  vertical-align: top;
+}
+
+.events-table th {
+  color: #5a636d;
+  font-weight: 600;
+}
+
+.events-table td code {
+  word-break: break-all;
+}
+
+.pagination {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.pagination button {
+  margin-top: 0;
+}
+
+.refresh-link {
+  margin-left: 0.75rem;
+}

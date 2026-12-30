@@ -36,8 +36,8 @@ only. No paid services, no cloud accounts needed.
 
 Flow: a client POSTs an event to the backend, the backend publishes it to
 the `events` Kafka topic, the consumer worker reads it back and stores it in
-the `events` table in Postgres, and the dashboard reads backend health and
-(event data, in later milestones) from the API.
+the `events` table in Postgres, and the dashboard polls the query API and
+shows the newest events in a live table that refreshes every 5 seconds.
 
 ## Tech stack
 
@@ -102,6 +102,9 @@ npm run dev   # serves on http://localhost:5173
 cd backend
 pytest
 ruff check app tests
+cd ../frontend
+npm test
+npm run build
 ```
 
 ## API
@@ -137,7 +140,16 @@ Event payload shape:
 }
 ```
 
-## Project structure
+## Live dashboard feed
+
+The dashboard polls `GET /events` every 5 seconds and renders the newest
+events in a table (received time, event type, source, payload). The feed has
+text filters for event type and source, 10 events per page with Previous /
+Next pagination, an auto-refresh checkbox to pause polling, a manual
+Refresh button, and loading, empty, and error states. The API client lives
+in `frontend/src/api.ts`; the feed component in
+`frontend/src/components/EventFeed.tsx`, covered by Vitest + Testing
+Library tests (`npm test` in `frontend/`).
 
 ```text
 .
@@ -157,8 +169,13 @@ Event payload shape:
 │   │   └── test_events.py      # GET /events: filters, time range, pagination
 │   ├── requirements.txt
 │   └── Dockerfile
-├── frontend/                   # React + Vite + TypeScript dashboard shell
+├── frontend/                   # React + Vite + TypeScript dashboard
 │   ├── src/App.tsx             # dashboard shell, shows backend status
+│   ├── src/api.ts              # typed client for GET /events
+│   ├── src/components/EventFeed.tsx  # live event table, filters, polling
+│   ├── src/components/EventFeed.test.tsx
+│   ├── src/api.test.ts
+│   ├── vitest.config.ts        # Vitest + jsdom test setup
 │   └── Dockerfile
 └── .github/workflows/ci.yml    # backend ruff + pytest, frontend build
 ```
@@ -169,8 +186,8 @@ Event payload shape:
    stack, FastAPI + Kafka + Postgres skeleton, React dashboard shell, CI.
 2. **Event query API** (this PR): `GET /events` with filters (type, source, time
    range) and pagination, reading from Postgres.
-3. **Live dashboard feed**: event table in React, polling the query API,
-   auto-refresh.
+3. **Live dashboard feed** (this PR): event table in React, polling the
+   query API, auto-refresh.
 4. **Aggregations and charts**: counts by event type and throughput over
    time, computed in SQL, rendered as charts.
 5. **Event schemas**: per-type payload validation and schema versioning.

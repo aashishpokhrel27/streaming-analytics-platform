@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import EventFeed from './components/EventFeed'
 
 const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8000'
 
@@ -72,12 +73,9 @@ export default function App() {
           </button>
         </section>
 
-        <section className="card">
+        <section className="card card-wide">
           <h2>Live events</h2>
-          <p className="muted">
-            No events yet. The live feed lands in Milestone 3, once the event
-            query API is in place.
-          </p>
+          <EventFeed />
         </section>
 
         <section className="card">
