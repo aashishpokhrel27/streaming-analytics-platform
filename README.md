@@ -48,7 +48,7 @@ shows the newest events in a live table that refreshes every 5 seconds.
 | Storage  | Postgres 16                                 |
 | Frontend | React 18, Vite 5, TypeScript                |
 | Runtime  | Docker + Docker Compose                     |
-| CI       | GitHub Actions (ruff, pytest, npm build)    |
+| CI       | GitHub Actions (ruff, pytest, coverage, npm build) |
 
 ## How to run locally
 
@@ -105,6 +105,23 @@ ruff check app tests
 cd ../frontend
 npm test
 npm run build
+```
+
+Coverage is reported on every CI run (term-missing in the log, plus a
+`backend-coverage` artifact with `coverage.xml`); run it locally with:
+
+```bash
+cd backend
+pytest --cov=app --cov-report=term-missing --cov-report=xml
+```
+
+The integration tests (`backend/tests/test_integration.py`) boot real
+Postgres and Kafka containers, so they need a Docker daemon and skip
+cleanly without one. Run only them, or skip them:
+
+```bash
+pytest tests/test_integration.py   # just the end-to-end tests
+pytest tests -m "not integration"  # everything except them
 ```
 
 ## API
@@ -312,6 +329,35 @@ go straight to the dead letter, transient failures retry with exponential
 backoff and then dead-letter, malformed messages are dead-lettered, and a
 dead-letter publish failure does not wedge the consumer.
 
+## Integration tests
+
+`backend/tests/test_integration.py` proves the whole pipeline against
+real services instead of fakes: testcontainers boots Postgres 16 and
+Kafka (`apache/kafka:3.8.0`, KRaft mode, the same image and settings as
+`docker-compose.yml`), then the tests POST events through the FastAPI
+app, run the real consumer, and read the results back through the query
+API. Covered:
+
+- The full pipeline: POST -> Kafka -> consumer -> Postgres, then
+  `GET /events` and the `/stats` endpoints read the stored events back.
+- A payload that fails validation is rejected with `422` and never
+  reaches the topic (a fresh consumer group still sees only the valid
+  events).
+- A producer writing straight to Kafka bypasses API validation, so the
+  consumer dead-letters the bad payloads: the `events.dlq` envelopes
+  carry the original message, the error type, and the source offset.
+
+The Kafka container is a plain `DockerContainer` with the Compose
+environment, because testcontainers' own `KafkaContainer` only supports
+the Confluent image (its start script sources `/etc/confluent/docker/*`).
+The broker binds host port 9092, as in Compose, so the advertised
+listener is known before the container starts.
+
+The tests need a Docker daemon and skip cleanly without one, so they run
+in CI on every pull request and stay out of the way on machines without
+Docker. They share one stack for the module and build on each other's
+state, so they run in file order.
+
 ```text
 .
 ├── docker-compose.yml          # kafka, postgres, backend, consumer, frontend
@@ -335,7 +381,8 @@ dead-letter publish failure does not wedge the consumer.
 │   │   ├── test_schemas.py     # schema validation, versioning, GET /schemas
 │   │   ├── test_seed.py        # seed generator: determinism, validity, send path
 │   │   ├── test_error_handling.py  # consumer retries, dead-letter topic
-│   │   └── test_aggregations.py  # /stats/by-type + /stats/throughput
+│   │   ├── test_aggregations.py  # /stats/by-type + /stats/throughput
+│   │   └── test_integration.py  # end-to-end: real Postgres + Kafka
 │   ├── requirements.txt
 │   └── Dockerfile
 ├── frontend/                   # React + Vite + TypeScript dashboard
@@ -369,7 +416,7 @@ dead-letter publish failure does not wedge the consumer.
    events so the dashboard can be demoed without manual curl calls.
 7. **Error handling** (PR #7, open): dead-letter topic for events that
    fail to store, retry handling in the consumer.
-8. **Integration tests**: end-to-end tests with testcontainers (real Kafka
+8. **Integration tests** (PR #8, open): end-to-end tests with testcontainers (real Kafka
    and Postgres), coverage reporting.
 9. **Observability**: structured logging, a `/metrics` endpoint, basic
    request timing.
