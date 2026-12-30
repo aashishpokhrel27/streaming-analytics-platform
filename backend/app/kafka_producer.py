@@ -27,13 +27,23 @@ def get_producer() -> KafkaProducer:
     return _producer
 
 
-def publish_event(event_type: str, payload: dict[str, Any], source: str = "api") -> None:
+def publish_event(
+    event_type: str,
+    payload: dict[str, Any],
+    source: str = "api",
+    schema_version: int = 1,
+) -> None:
     """Publish one event to the Kafka topic, blocking until acknowledged.
 
     Raises kafka.errors.KafkaError if the broker does not acknowledge the
     record within 10 seconds.
     """
-    message = {"event_type": event_type, "source": source, "payload": payload}
+    message = {
+        "event_type": event_type,
+        "source": source,
+        "payload": payload,
+        "schema_version": schema_version,
+    }
     future = get_producer().send(settings.kafka_topic, key=event_type, value=message)
     record = future.get(timeout=10)
     logger.info(

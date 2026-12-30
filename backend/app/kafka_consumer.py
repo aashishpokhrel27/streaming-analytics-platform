@@ -12,18 +12,33 @@ from kafka import KafkaConsumer
 from .config import settings
 from .db import SessionLocal
 from .models import Event
+from .schemas import validate_event
 
 logger = logging.getLogger(__name__)
 
 
 def store_event(message: dict[str, Any]) -> Event:
-    """Persist one consumed event message and return the stored row."""
+    """Validate and persist one consumed event message, returning the row.
+
+    The payload is re-validated here even though the API already checked
+    it: a producer writing straight to the topic bypasses the API, and a
+    bad payload must not reach the table. Raises
+    pydantic.ValidationError (or UnknownSchemaVersionError) for a payload
+    that does not match its schema; the consumer loop logs that and moves
+    on to the next record.
+    """
+    payload = validate_event(
+        message["event_type"],
+        message.get("payload"),
+        message.get("schema_version", 1),
+    )
     db = SessionLocal()
     try:
         event = Event(
             event_type=message["event_type"],
             source=message.get("source", "api"),
-            payload=message.get("payload"),
+            payload=payload,
+            schema_version=message.get("schema_version", 1),
         )
         db.add(event)
         db.commit()

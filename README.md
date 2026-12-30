@@ -112,8 +112,10 @@ npm run build
 | Method     | Path      | Description                              |
 | ---------- | --------- | ---------------------------------------- |
 | `GET`      | `/health` | Service status (no auth, no dependencies)|
-| `POST`     | `/events` | Publish an event to the `events` topic; returns `202` |
+| `POST`     | `/events` | Publish an event to the `events` topic; payload validated against its event schema, returns `202` |
 | `GET`      | `/events` | List stored events, newest first, with filters and pagination |
+| `GET`      | `/schemas` | List registered event schemas with their versions and JSON Schema |
+| `GET`      | `/schemas/{event_type}` | Schema versions for one event type |
 | `GET`      | `/stats/by-type` | Count stored events grouped by event type, most common first |
 | `GET`      | `/stats/throughput` | Events per time bucket over a recent window |
 | `GET`      | `/docs`   | Interactive Swagger UI                   |
@@ -149,8 +151,49 @@ Event payload shape:
 {
   "event_type": "page_view",
   "source": "web",
+  "schema_version": 1,
   "payload": {"page": "/pricing"}
 }
+```
+
+`schema_version` is optional and defaults to 1. The payload is validated
+against the registered schema for its event type and version before
+anything is published (see [Event schemas](#event-schemas) below); a
+payload that does not match is rejected with `422` and a per-field error
+list, and an unregistered version of a known type is rejected with `422`
+naming the available versions. The consumer re-validates each message it
+reads from the topic, so a producer writing straight to Kafka cannot
+store a bad payload either. Each stored event keeps its `schema_version`,
+and `GET /events` returns it, so the dashboard can show which schema a
+payload follows.
+
+## Event schemas
+
+Registered event types and their payload schemas (all version 1 for now):
+
+| Event type | Required fields | Optional fields |
+| ---------- | --------------- | --------------- |
+| `page_view` | `page` (string) | `referrer`, `user_id` |
+| `click` | `element` (string) | `page`, `user_id` |
+| `purchase` | `order_id` (string), `amount` (number, >= 0) | `currency` (3-letter code, default `USD`), `items` (integer, >= 1) |
+| `signup` | `user_id` (string) | `plan`, `referral_code` |
+
+Rules:
+
+- Unknown fields are rejected, so a typo in a field name fails loudly
+  instead of silently storing a payload the dashboard misreads.
+- Defaults are filled in during validation: a `purchase` without
+  `currency` is stored with `"currency": "USD"`.
+- Event types with no registered schema are accepted as-is, so a new
+  producer is not blocked while its schema is being added. To register
+  one, add its payload model to `SCHEMA_REGISTRY` in
+  `backend/app/schemas.py`; a new version is a new model class, so old
+  payloads keep validating against the version they were sent with.
+- `GET /schemas` lists every registered type with its versions and JSON
+  Schema, so clients can discover the contract without reading the code:
+
+```bash
+curl http://localhost:8000/schemas/page_view
 ```
 
 ## Live dashboard feed
@@ -190,6 +233,7 @@ Library tests.
 │   ├── app/
 │   │   ├── main.py             # FastAPI app: /health, POST /events
 │   │   ├── events.py           # GET /events: filters + pagination
+│   │   ├── schemas.py          # event schemas: registry, validation, GET /schemas
 │   │   ├── aggregations.py     # GET /stats/by-type, /stats/throughput
 │   │   ├── config.py           # env-based settings
 │   │   ├── db.py               # SQLAlchemy engine + session
@@ -199,6 +243,7 @@ Library tests.
 │   ├── tests/
 │   │   ├── test_health.py
 │   │   ├── test_events.py      # GET /events: filters, time range, pagination
+│   │   ├── test_schemas.py     # schema validation, versioning, GET /schemas
 │   │   └── test_aggregations.py  # /stats/by-type + /stats/throughput
 │   ├── requirements.txt
 │   └── Dockerfile
@@ -227,7 +272,8 @@ Library tests.
    query API, auto-refresh.
 4. **Aggregations and charts** (this PR): counts by event type and
    throughput over time, computed in SQL, rendered as charts.
-5. **Event schemas**: per-type payload validation and schema versioning.
+5. **Event schemas** (this PR): per-type payload validation and schema
+   versioning.
 6. **Seed data generator**: script that produces realistic events so the
    dashboard can be demoed without manual curl calls.
 7. **Error handling**: dead-letter topic for events that fail to store,
