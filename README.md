@@ -1,2 +1,187 @@
-# streaming-analytics-platform
-Real-time streaming analytics platform: Kafka event ingestion, FastAPI processing, Postgres storage, React dashboard, Docker.
+# Streaming Analytics Platform
+
+A real-time streaming analytics platform: events flow in through Kafka, get
+processed by a FastAPI backend, land in Postgres, and show up on a React
+dashboard. Everything runs locally in Docker with free, open-source software
+only. No paid services, no cloud accounts needed.
+
+## Architecture
+
+```text
+                    +------------------+
+                    |  Event producers |
+                    |  (API clients,   |
+                    |   future sources)|
+                    +--------+---------+
+                             | POST /events
+                             v
+                    +------------------+        +------------------+
+                    |  FastAPI backend | -------> |  Kafka (KRaft)   |
+                    |  :8000           | publish  |  topic: events   |
+                    +--------+---------+          +--------+---------+
+                             |                             | consume
+                             |                             v
+                    +--------v---------+          +------------------+
+                    |  Postgres 16     | <------- |  Consumer worker |
+                    |  events table    |  store   |  (same backend   |
+                    +--------+---------+          |   image)         |
+                             |                     +------------------+
+                             | SQL
+                             v
+                    +------------------+
+                    |  React dashboard |
+                    |  :5173           |
+                    +------------------+
+```
+
+Flow: a client POSTs an event to the backend, the backend publishes it to
+the `events` Kafka topic, the consumer worker reads it back and stores it in
+the `events` table in Postgres, and the dashboard reads backend health and
+(event data, in later milestones) from the API.
+
+## Tech stack
+
+| Layer    | Tech                                        |
+| -------- | ------------------------------------------- |
+| Ingestion| Apache Kafka 3.8 (KRaft mode, no Zookeeper) |
+| Backend  | Python 3.12, FastAPI, SQLAlchemy, kafka-python |
+| Storage  | Postgres 16                                 |
+| Frontend | React 18, Vite 5, TypeScript                |
+| Runtime  | Docker + Docker Compose                     |
+| CI       | GitHub Actions (ruff, pytest, npm build)    |
+
+## How to run locally
+
+Prerequisites: Docker and Docker Compose (v2).
+
+```bash
+# From the repo root, start the whole stack
+docker compose up -d --build
+
+# Check the backend is up
+curl http://localhost:8000/health
+
+# Send a test event
+curl -X POST http://localhost:8000/events \
+  -H "Content-Type: application/json" \
+  -d '{"event_type": "page_view", "source": "web", "payload": {"page": "/pricing"}}'
+
+# Stop everything (add -v to wipe the data volumes too)
+docker compose down
+```
+
+| Service  | URL                       |
+| -------- | ------------------------- |
+| Frontend | http://localhost:5173     |
+| Backend  | http://localhost:8000     |
+| Backend docs (Swagger) | http://localhost:8000/docs |
+| Kafka    | localhost:9092 (host) / kafka:9092 (inside Compose) |
+| Postgres | localhost:5432           |
+
+### Run the backend without Docker
+
+```bash
+cd backend
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp ../.env.example .env   # adjust DATABASE_URL / KAFKA_BOOTSTRAP_SERVERS
+uvicorn app.main:app --reload
+```
+
+### Run the frontend without Docker
+
+```bash
+cd frontend
+npm install
+npm run dev   # serves on http://localhost:5173
+```
+
+### Run the tests
+
+```bash
+cd backend
+pytest
+ruff check app tests
+```
+
+## API
+
+| Method     | Path      | Description                              |
+| ---------- | --------- | ---------------------------------------- |
+| `GET`      | `/health` | Service status (no auth, no dependencies)|
+| `POST`     | `/events` | Publish an event to the `events` topic; returns `202` |
+| `GET`      | `/docs`   | Interactive Swagger UI                   |
+
+Event payload shape:
+
+```json
+{
+  "event_type": "page_view",
+  "source": "web",
+  "payload": {"page": "/pricing"}
+}
+```
+
+## Project structure
+
+```text
+.
+├── docker-compose.yml          # kafka, postgres, backend, consumer, frontend
+├── .env.example                # local config template (copy to .env)
+├── backend/
+│   ├── app/
+│   │   ├── main.py             # FastAPI app: /health, POST /events
+│   │   ├── config.py           # env-based settings
+│   │   ├── db.py               # SQLAlchemy engine + session
+│   │   ├── models.py           # events table model
+│   │   ├── kafka_producer.py   # publish events to Kafka
+│   │   └── kafka_consumer.py   # consume events into Postgres
+│   ├── tests/
+│   │   └── test_health.py
+│   ├── requirements.txt
+│   └── Dockerfile
+├── frontend/                   # React + Vite + TypeScript dashboard shell
+│   ├── src/App.tsx             # dashboard shell, shows backend status
+│   └── Dockerfile
+└── .github/workflows/ci.yml    # backend ruff + pytest, frontend build
+```
+
+## Milestone plan
+
+1. **Day 1 — Project scaffolding** (this PR): repo layout, Docker Compose
+   stack, FastAPI + Kafka + Postgres skeleton, React dashboard shell, CI.
+2. **Event query API**: `GET /events` with filters (type, source, time
+   range) and pagination, reading from Postgres.
+3. **Live dashboard feed**: event table in React, polling the query API,
+   auto-refresh.
+4. **Aggregations and charts**: counts by event type and throughput over
+   time, computed in SQL, rendered as charts.
+5. **Event schemas**: per-type payload validation and schema versioning.
+6. **Seed data generator**: script that produces realistic events so the
+   dashboard can be demoed without manual curl calls.
+7. **Error handling**: dead-letter topic for events that fail to store,
+   retry handling in the consumer.
+8. **Integration tests**: end-to-end tests with testcontainers (real Kafka
+   and Postgres), coverage reporting.
+9. **Observability**: structured logging, a `/metrics` endpoint, basic
+   request timing.
+10. **Polish and docs**: production-oriented Compose notes, demo script,
+    final README pass.
+
+## What Day 1 includes
+
+- Docker Compose stack: Kafka (KRaft, no Zookeeper), Postgres 16, backend,
+  consumer worker, frontend. One command brings it all up.
+- FastAPI backend with a working `/health` endpoint and `POST /events`,
+  which publishes to Kafka.
+- Real Kafka producer and consumer modules (kafka-python), configured by
+  environment variables; the consumer persists events to Postgres.
+- SQLAlchemy `events` table model and database session wiring.
+- React + Vite + TypeScript dashboard shell that fetches the backend
+  `/health` endpoint and shows backend status.
+- Pytest coverage for the health endpoint, ruff linting, and a GitHub
+  Actions CI workflow covering backend and frontend.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

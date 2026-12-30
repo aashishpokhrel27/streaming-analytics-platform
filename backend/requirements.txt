@@ -1,0 +1,9 @@
+fastapi==0.115.6
+uvicorn==0.34.0
+SQLAlchemy==2.0.36
+psycopg[binary]==3.2.4
+kafka-python==3.0.13
+pydantic-settings==2.7.0
+httpx==0.28.1
+pytest==8.3.4
+ruff==0.8.4
