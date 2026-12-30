@@ -85,6 +85,21 @@ same way behind a load balancer. Postgres is the single writer bottleneck;
 if it becomes one, the fix is a bigger instance or a read replica for
 `GET /events` and `/stats`, not more app replicas.
 
+## Flink: checkpoints and restarts
+
+- The Flink job checkpoints every 30 seconds
+  (`FLINK_CHECKPOINT_INTERVAL_MS`) to the jobmanager's local directory,
+  so a jobmanager restart loses the checkpoints; the job then restarts
+  from the earliest Kafka offset and rebuilds the counts. The JDBC
+  upsert makes the rebuild overwrite rather than duplicate rows, so the
+  counts stay correct.
+- The Flink UI on `:8081` has no authentication: the production
+  overrides bind it to localhost, and it must stay behind the same
+  reverse proxy as the API if it is ever exposed.
+- The jobmanager and taskmanager each need roughly 1-2 GB of memory;
+  the production overrides cap them (1G / 2G). Raise the taskmanager
+  limit before raising the job's parallelism.
+
 ## Retention and backups
 
 - Kafka keeps topics for 7 days by default. To change that, set
@@ -132,7 +147,7 @@ can forward them without parsing free text.
 ## Upgrades
 
 All images are pinned (`apache/kafka:3.8.0`, `postgres:16`,
-`python:3.12-slim`, `node:20-alpine`), and the backend pins its Python
+`python:3.12-slim`, `node:20-alpine`, `flink:1.20.6-scala_2.12-java17`), and the backend pins its Python
 dependencies in `backend/requirements.txt`. Upgrade one layer at a time,
 then run the test suite and the integration tests before deploying:
 `cd backend && pytest`, and `docker compose up` followed by

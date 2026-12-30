@@ -1,0 +1,17 @@
+# Only the Flink image builds with the repo root as its context (see
+# flink/Dockerfile); the backend and frontend builds use their own
+# directories as context and are unaffected by this file. Keep the
+# context small: node_modules alone is ~100M.
+.git
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.venv
+venv
+node_modules
+frontend/dist
+frontend/.vite
+data
+.env
+*.log

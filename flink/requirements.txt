@@ -1,0 +1,6 @@
+# PyFlink for the stream-processing job (app.flink_job). The version must
+# match the Flink cluster's minor version (1.20.x, see Dockerfile).
+# pydantic-settings is the only other dependency: the job reads the
+# backend's settings (app.config) for its Kafka and JDBC configuration.
+apache-flink==1.20.0
+pydantic-settings==2.7.0

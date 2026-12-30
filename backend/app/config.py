@@ -39,5 +39,18 @@ class Settings(BaseSettings):
     iceberg_namespace: str = "analytics"
     iceberg_table: str = "events"
 
+    # Apache Flink stream-processing job (app.flink_job): windowed
+    # per-type counts from the Kafka topic into flink_event_counts.
+    # The JDBC URL is separate from DATABASE_URL because the Flink JDBC
+    # sink needs a jdbc: URL, not a SQLAlchemy one; the defaults match
+    # the local services (localhost here, the `postgres` service name in
+    # Compose), override with env vars elsewhere.
+    flink_window_seconds: int = 60
+    flink_kafka_group_id: str = "streaming-analytics-flink"
+    flink_checkpoint_interval_ms: int = 30000
+    flink_jdbc_url: str = "jdbc:postgresql://localhost:5432/streaming"
+    flink_jdbc_user: str = "streaming"
+    flink_jdbc_password: str = "streaming"
+
 
 settings = Settings()

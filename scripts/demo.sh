@@ -66,6 +66,7 @@ cmd_up() {
     echo "  Backend     $BACKEND_URL"
     echo "  API docs    $BACKEND_URL/docs"
     echo "  Metrics     $BACKEND_URL/metrics"
+    echo "  Flink UI    http://localhost:8081"
     echo
     echo "Events by type: $counts"
     echo
@@ -79,6 +80,7 @@ cmd_status() {
     echo
     echo "Backend health: $(curl -fsS "$BACKEND_URL/health" || echo "unreachable")"
     echo "Events by type: $(curl -fsS "$BACKEND_URL/stats/by-type" || echo "unreachable")"
+    echo "Flink counts: $(curl -fsS "$BACKEND_URL/stats/flink?window_minutes=60" || echo "unreachable")"
 }
 
 cmd_down() {

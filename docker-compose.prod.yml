@@ -84,3 +84,24 @@ services:
       - "127.0.0.1:5173:5173"
     logging: *default-logging
     <<: *default-limits
+
+  flink-jobmanager:
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8081:8081"
+    logging: *default-logging
+    <<: *default-limits
+
+  flink-taskmanager:
+    restart: unless-stopped
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 2G
+
+  flink-job:
+    restart: unless-stopped
+    logging: *default-logging
+    <<: *default-limits

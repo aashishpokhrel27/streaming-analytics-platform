@@ -45,13 +45,17 @@ shows the newest events in a live table that refreshes every 5 seconds.
 Stored events can be archived to an Apache Iceberg table with the
 one-shot export job (see [Apache Iceberg sink](#apache-iceberg-sink)),
 so the event history is queryable as a partitioned Parquet lake table
-as well as in Postgres.
+as well as in Postgres. A Flink job reads the same topic in its own
+consumer group and writes per-minute per-type counts into Postgres (see
+[Apache Flink stream processing](#apache-flink-stream-processing)),
+served by `GET /stats/flink`.
 
 ## Tech stack
 
 | Layer    | Tech                                        |
 | -------- | ------------------------------------------- |
 | Ingestion| Apache Kafka 3.8 (KRaft mode, no Zookeeper) |
+| Stream processing | Apache Flink 1.20 (PyFlink DataStream API, Kafka source, JDBC sink) |
 | Backend  | Python 3.12, FastAPI, SQLAlchemy, kafka-python |
 | Storage  | Postgres 16, Apache Iceberg 0.12 (PyIceberg, local filesystem warehouse) |
 | Frontend | React 18, Vite 5, TypeScript                |
@@ -92,6 +96,7 @@ data, and print the URLs — run the demo script instead (see
 | Backend  | http://localhost:8000     |
 | Backend docs (Swagger) | http://localhost:8000/docs |
 | Metrics (Prometheus) | http://localhost:8000/metrics |
+| Flink UI | http://localhost:8081     |
 | Kafka    | localhost:9092 (host) / kafka:9092 (inside Compose) |
 | Postgres | localhost:5432           |
 
@@ -152,6 +157,7 @@ pytest tests -m "not integration"  # everything except them
 | `GET`      | `/schemas/{event_type}` | Schema versions for one event type |
 | `GET`      | `/stats/by-type` | Count stored events grouped by event type, most common first |
 | `GET`      | `/stats/throughput` | Events per time bucket over a recent window |
+| `GET`      | `/stats/flink` | Per-type event counts per 1-minute window, computed by the Flink job |
 | `GET`      | `/metrics` | Prometheus metrics: request counts and durations, pipeline counters, process stats |
 | `GET`      | `/docs`   | Interactive Swagger UI                   |
 
@@ -346,6 +352,66 @@ day partitions, and the export job against an in-memory database. The
 tests need the `pyiceberg-core` extra (a Rust extension PyIceberg uses
 for partition transforms such as `day`); it is in `requirements.txt`.
 
+## Apache Flink stream processing
+
+The SQL aggregations in `/stats` answer "how many events so far"; the
+Flink job answers the same question in the stream, as the events
+arrive. `backend/app/flink_job.py` is a PyFlink DataStream job:
+
+```text
+Kafka events topic --(own consumer group)--> Flink job
+    (1-minute tumbling processing-time windows, keyed by event type)
+        --JDBC upsert--> Postgres flink_event_counts
+```
+
+- **Source:** the `events` Kafka topic, from the earliest offset, in
+  the `streaming-analytics-flink` consumer group, so the job never
+  interferes with the consumer that stores events.
+- **Windows:** 1-minute tumbling processing-time windows
+  (`FLINK_WINDOW_SECONDS`), keyed by event type; a bad record (not a
+  JSON object, or no string `event_type`) is filtered out, not counted.
+- **Sink:** the JDBC sink upserts one row per (window, event type) into
+  `flink_event_counts`, on the composite primary key
+  `(window_start, event_type)`, so a replayed window overwrites instead
+  of duplicating. The job checkpoints every 30 seconds
+  (`FLINK_CHECKPOINT_INTERVAL_MS`).
+- **Serving:** `GET /stats/flink` reads the table back, newest window
+  first, with an optional `event_type` filter and a `window_minutes`
+  lookback (default 60).
+
+The cluster runs in Compose: `flink-jobmanager` (Flink UI on
+http://localhost:8081), `flink-taskmanager`, and `flink-job`, which
+submits the job with `flink run -py` and stays attached while it runs.
+All three use the `flink/Dockerfile` image (official Flink 1.20.6 plus
+Python 3.10, PyFlink 1.20.0, and the Kafka, JDBC, and Postgres JDBC
+connector jars in `$FLINK_HOME/lib`); the job code is the backend's
+`app` package, so it reads the same settings as the backend. Restarting
+the job re-reads the topic from the earliest offset and rebuilds the
+counts; the upsert keeps them correct.
+
+```bash
+# Check the job is running (Flink UI), and read its output
+curl "http://localhost:8000/stats/flink?window_minutes=60"
+```
+
+Two things to know about the job as it stands:
+
+- It counts in processing time, not event time: a window is the minute
+  the events arrived in, so late or replayed events land in the window
+  they are processed in, not the one they were sent in.
+- Checkpoints go to the jobmanager's local directory, so a jobmanager
+  restart loses them; the job restarts from the earliest offset and the
+  upsert rebuilds the counts (see docs/production.md).
+
+Tests live in `backend/tests/test_flink_job.py`: the pure helpers
+(record parsing, window bounds, the upsert SQL), the aggregation and
+window functions, the pipeline wiring against stubbed PyFlink modules
+(source topic and group, window size, JDBC sink SQL and connection),
+and the `/stats/flink` endpoint plus the table's primary key. The live
+job is not covered by tests: it needs a JVM and a cluster, so run
+`docker compose up` and watch the Flink UI and `GET /stats/flink` to
+prove it end to end.
+
 ## Demo script
 
 `scripts/demo.sh` is the one-command way to show the platform working:
@@ -504,7 +570,8 @@ state, so they run in file order.
 ```text
 .
 ├── docker-compose.yml          # kafka, postgres, backend, consumer, frontend,
-│                               # seed + Iceberg export one-shot services
+│                               # flink cluster + job, seed + Iceberg export
+│                               # one-shot services
 ├── docker-compose.prod.yml     # production overrides: restart, limits,
 │                               # log rotation, localhost-only ports
 ├── docs/
@@ -530,6 +597,10 @@ state, so they run in file order.
 │   │   ├── iceberg_sink.py     # Apache Iceberg sink: analytics.events
 │   │   │                       # table (day + event_type partitions)
 │   │   ├── iceberg_export.py   # one-shot export: Postgres -> Iceberg
+│   │   ├── flink_job.py        # Apache Flink job: 1-minute per-type
+│   │   │                       # windowed counts, Kafka -> Postgres
+│   │   ├── flink_transforms.py # pure helpers for the Flink job: record
+│   │   │                       # parsing, window bounds, upsert SQL
 │   │   └── seed.py             # seed data generator: realistic demo events
 │   ├── tests/
 │   │   ├── test_health.py
@@ -541,9 +612,14 @@ state, so they run in file order.
 │   │   ├── test_observability.py  # JSON logs, /metrics, request timing, counters
 │   │   ├── test_kafka_wait.py  # Kafka readiness pattern vs the KRaft log line
 │   │   ├── test_iceberg_sink.py  # Iceberg table, append/read, export job
+│   │   ├── test_flink_job.py   # Flink helpers, pipeline wiring (stubbed
+│   │   │                       # PyFlink), GET /stats/flink
 │   │   └── test_integration.py  # end-to-end: real Postgres + Kafka
 │   ├── requirements.txt
 │   └── Dockerfile
+├── flink/                      # Flink 1.20 image: Python + PyFlink +
+│   ├── Dockerfile              # Kafka/JDBC connector jars, job code
+│   └── requirements.txt        # apache-flink + pydantic-settings
 ├── frontend/                   # React + Vite + TypeScript dashboard
 │   ├── src/App.tsx             # dashboard shell, shows backend status
 │   ├── src/api.ts              # typed client for GET /events and /stats
@@ -601,10 +677,16 @@ monitor on `/metrics`.
    request timing.
 10. **Polish and docs** (PR #10, open): production-oriented Compose notes, demo script,
     final README pass.
-11. **Apache Iceberg sink** (this PR, skill-gap milestone): export stored
+11. **Apache Iceberg sink** (PR #11, skill-gap milestone): export stored
     events from Postgres to an `analytics.events` Iceberg table in a local
     filesystem warehouse (PyIceberg, SQL catalog on SQLite), partitioned by
     day and event type, with a one-shot export job and tests.
+12. **Apache Flink stream processing** (this PR, skill-gap milestone):
+    PyFlink DataStream job counting events per type in 1-minute
+    tumbling windows, Kafka source in its own consumer group, JDBC sink
+    upserting into `flink_event_counts` in Postgres, served by
+    `GET /stats/flink`; Flink 1.20 cluster (jobmanager, taskmanager,
+    submitter) in Compose with the Flink UI on :8081.
 
 ## What Day 1 includes
 
