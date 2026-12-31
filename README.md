@@ -26,29 +26,41 @@ only. No paid services, no cloud accounts needed.
                     |  events table    |  store   |  (same backend   |
                     +--------+---------+          |   image)         |
                              |                     +------------------+
-                             | SQL
-                             v
-                    +------------------+
-                    |  React dashboard |
-                    |  :5173           |
-                    +------------------+
+                             | SQL                       |
+                             v                           | export job
+                    +------------------+                 | (one-shot)
+                    |  React dashboard |                 v
+                    |  :5173           |          +------------------+
+                    +------------------+          |  Apache Iceberg  |
+                                            |  analytics.events|
+                                            |  (local warehouse,|
+                                            |   Parquet files) |
+                                            +------------------+
 ```
 
 Flow: a client POSTs an event to the backend, the backend publishes it to
 the `events` Kafka topic, the consumer worker reads it back and stores it in
 the `events` table in Postgres, and the dashboard polls the query API and
 shows the newest events in a live table that refreshes every 5 seconds.
+Stored events can be archived to an Apache Iceberg table with the
+one-shot export job (see [Apache Iceberg sink](#apache-iceberg-sink)),
+so the event history is queryable as a partitioned Parquet lake table
+as well as in Postgres. A Flink job reads the same topic in its own
+consumer group and writes per-minute per-type counts into Postgres (see
+[Apache Flink stream processing](#apache-flink-stream-processing)),
+served by `GET /stats/flink`.
 
 ## Tech stack
 
 | Layer    | Tech                                        |
 | -------- | ------------------------------------------- |
 | Ingestion| Apache Kafka 3.8 (KRaft mode, no Zookeeper) |
+| Stream processing | Apache Flink 1.20 (PyFlink DataStream API, Kafka source, JDBC sink) |
 | Backend  | Python 3.12, FastAPI, SQLAlchemy, kafka-python |
-| Storage  | Postgres 16                                 |
+| Storage  | Postgres 16, Apache Iceberg 0.12 (PyIceberg, local filesystem warehouse) |
 | Frontend | React 18, Vite 5, TypeScript                |
 | Runtime  | Docker + Docker Compose                     |
-| CI       | GitHub Actions (ruff, pytest, coverage, npm build) |
+| CI       | GitHub Actions (ruff, pytest, coverage, npm build, Compose validation) |
 
 ## How to run locally
 
@@ -70,11 +82,21 @@ curl -X POST http://localhost:8000/events \
 docker compose down
 ```
 
+For the guided version — start the stack, wait for the backend, seed demo
+data, and print the URLs — run the demo script instead (see
+[Demo script](#demo-script)):
+
+```bash
+./scripts/demo.sh up
+```
+
 | Service  | URL                       |
 | -------- | ------------------------- |
 | Frontend | http://localhost:5173     |
 | Backend  | http://localhost:8000     |
 | Backend docs (Swagger) | http://localhost:8000/docs |
+| Metrics (Prometheus) | http://localhost:8000/metrics |
+| Flink UI | http://localhost:8081     |
 | Kafka    | localhost:9092 (host) / kafka:9092 (inside Compose) |
 | Postgres | localhost:5432           |
 
@@ -135,6 +157,8 @@ pytest tests -m "not integration"  # everything except them
 | `GET`      | `/schemas/{event_type}` | Schema versions for one event type |
 | `GET`      | `/stats/by-type` | Count stored events grouped by event type, most common first |
 | `GET`      | `/stats/throughput` | Events per time bucket over a recent window |
+| `GET`      | `/stats/flink` | Per-type event counts per 1-minute window, computed by the Flink job |
+| `GET`      | `/metrics` | Prometheus metrics: request counts and durations, pipeline counters, process stats |
 | `GET`      | `/docs`   | Interactive Swagger UI                   |
 
 Query an event feed:
@@ -278,6 +302,137 @@ event is rejected. Tests live in `backend/tests/test_seed.py`: same seed
 gives the same events, every generated event passes schema validation,
 and the send path counts accepted vs. rejected responses.
 
+## Apache Iceberg sink
+
+The hot path (Kafka to Postgres) is for live queries; the Iceberg sink
+is the cold-storage side. `backend/app/iceberg_sink.py` writes stored
+events to an `analytics.events` Iceberg table in a local filesystem
+warehouse, and `backend/app/iceberg_export.py` is the one-shot job
+that copies every row of the Postgres `events` table into it:
+
+```bash
+# With the stack up (writes to the iceberg-warehouse volume)
+docker compose --profile tools run --rm export-iceberg
+
+# Or locally, from backend/ (writes to ./data/iceberg-warehouse)
+python -m app.iceberg_export
+```
+
+The table mirrors the Postgres `events` table: `id`, `event_type`,
+`source`, `payload` (the validated payload serialized to a JSON
+string, so one column covers every payload shape), `schema_version`,
+and `received_at`. It is partitioned by `day(received_at)` and
+`event_type`, so a query for one day or one type reads only the files
+it needs, and every append creates a new snapshot, so the table keeps
+its history.
+
+No extra service is needed: PyIceberg writes the Parquet data files
+and Iceberg metadata under the warehouse directory, with a SQL catalog
+backed by a SQLite database next to it (`catalog.db`). Point
+`ICEBERG_WAREHOUSE_PATH` at shared storage (S3, GCS, ADLS) and swap the
+catalog URI to run the same table against a remote warehouse; the table
+definition does not change. A query engine that reads Iceberg (Spark,
+Trino, DuckDB) can then query the archive directly.
+
+Two things to know about the export as it stands:
+
+- It is append-only and has no watermark: running it twice exports
+  every row twice. Run it against a fresh warehouse, or delete the
+  warehouse between runs, when exact-once counts matter. An
+  incremental export (only rows with `id` past the last exported one)
+  is the natural next step.
+- The export only reads what the consumer already stored, and never
+  touches Kafka, so a failed export cannot lose or duplicate live
+  events.
+
+Tests live in `backend/tests/test_iceberg_sink.py`: table creation
+with the schema and partition spec, append and read-back round trips,
+empty-append and double-append behavior, Parquet files landing in the
+day partitions, and the export job against an in-memory database. The
+tests need the `pyiceberg-core` extra (a Rust extension PyIceberg uses
+for partition transforms such as `day`); it is in `requirements.txt`.
+
+## Apache Flink stream processing
+
+The SQL aggregations in `/stats` answer "how many events so far"; the
+Flink job answers the same question in the stream, as the events
+arrive. `backend/app/flink_job.py` is a PyFlink DataStream job:
+
+```text
+Kafka events topic --(own consumer group)--> Flink job
+    (1-minute tumbling processing-time windows, keyed by event type)
+        --JDBC upsert--> Postgres flink_event_counts
+```
+
+- **Source:** the `events` Kafka topic, from the earliest offset, in
+  the `streaming-analytics-flink` consumer group, so the job never
+  interferes with the consumer that stores events.
+- **Windows:** 1-minute tumbling processing-time windows
+  (`FLINK_WINDOW_SECONDS`), keyed by event type; a bad record (not a
+  JSON object, or no string `event_type`) is filtered out, not counted.
+- **Sink:** the JDBC sink upserts one row per (window, event type) into
+  `flink_event_counts`, on the composite primary key
+  `(window_start, event_type)`, so a replayed window overwrites instead
+  of duplicating. The job checkpoints every 30 seconds
+  (`FLINK_CHECKPOINT_INTERVAL_MS`).
+- **Serving:** `GET /stats/flink` reads the table back, newest window
+  first, with an optional `event_type` filter and a `window_minutes`
+  lookback (default 60).
+
+The cluster runs in Compose: `flink-jobmanager` (Flink UI on
+http://localhost:8081), `flink-taskmanager`, and `flink-job`, which
+submits the job with `flink run -py` and stays attached while it runs.
+All three use the `flink/Dockerfile` image (official Flink 1.20.6 plus
+Python 3.10, PyFlink 1.20.0, and the Kafka, JDBC, and Postgres JDBC
+connector jars in `$FLINK_HOME/lib`); the job code is the backend's
+`app` package, so it reads the same settings as the backend. Restarting
+the job re-reads the topic from the earliest offset and rebuilds the
+counts; the upsert keeps them correct.
+
+```bash
+# Check the job is running (Flink UI), and read its output
+curl "http://localhost:8000/stats/flink?window_minutes=60"
+```
+
+Two things to know about the job as it stands:
+
+- It counts in processing time, not event time: a window is the minute
+  the events arrived in, so late or replayed events land in the window
+  they are processed in, not the one they were sent in.
+- Checkpoints go to the jobmanager's local directory, so a jobmanager
+  restart loses them; the job restarts from the earliest offset and the
+  upsert rebuilds the counts (see docs/production.md).
+
+Tests live in `backend/tests/test_flink_job.py`: the pure helpers
+(record parsing, window bounds, the upsert SQL), the aggregation and
+window functions, the pipeline wiring against stubbed PyFlink modules
+(source topic and group, window size, JDBC sink SQL and connection),
+and the `/stats/flink` endpoint plus the table's primary key. The live
+job is not covered by tests: it needs a JVM and a cluster, so run
+`docker compose up` and watch the Flink UI and `GET /stats/flink` to
+prove it end to end.
+
+## Demo script
+
+`scripts/demo.sh` is the one-command way to show the platform working:
+
+```bash
+./scripts/demo.sh up      # start the stack, wait for the backend, seed data
+./scripts/demo.sh status  # stack state, backend health, events by type
+./scripts/demo.sh down    # stop the stack, keep the data volumes
+./scripts/demo.sh clean   # stop the stack and wipe the data volumes
+```
+
+`up` builds and starts the Compose stack, polls `GET /health` until the
+backend answers (up to 90 seconds, override with
+`HEALTH_TIMEOUT_SECONDS`), then runs the one-shot `seed` service (200
+events at 20 per second) and prints the dashboard, API docs, and metrics
+URLs plus the seeded event counts. It runs from the repo root no matter
+where you call it from, and exits non-zero with a pointer to the backend
+logs if the backend never becomes healthy. `down` and `clean` are thin
+wrappers over `docker compose down` (with `-v` for `clean`), so the data
+volumes survive a plain stop and are only wiped when asked for.
+
 ## Error handling
 
 The consumer never drops a record silently. When an event cannot be
@@ -329,6 +484,42 @@ go straight to the dead letter, transient failures retry with exponential
 backoff and then dead-letter, malformed messages are dead-lettered, and a
 dead-letter publish failure does not wedge the consumer.
 
+## Observability
+
+Every request and pipeline step is visible without attaching a debugger:
+
+- **Structured JSON logging.** All backend and consumer logs are one JSON
+  object per line (`timestamp`, `level`, `logger`, `message`, plus
+  fields). Key events carry structured fields: a stored event logs its
+  `event_id`, `event_type`, and Kafka `offset`; a dead letter logs its
+  `error_type` and `attempts`. Set the level with `LOG_LEVEL`
+  (`DEBUG`, `INFO`, `WARNING`, `ERROR`; default `INFO`).
+- **Request ids and timing.** Every response carries `X-Request-ID`
+  (echoes a caller-supplied id, otherwise a fresh UUID) and
+  `X-Process-Time` (handler duration in seconds), and every request
+  writes one structured log line with the method, path, status, and
+  `duration_ms`. The id is attached to all log lines written while the
+  request is handled, so one request's logs can be correlated.
+- **`GET /metrics`.** Prometheus exposition format, with the standard
+  process metrics plus:
+  - `http_requests_total{method, route, status}` and
+    `http_request_duration_seconds{method, route}` (the route label is
+    the route template, never the raw path, so path parameters cannot
+    explode the series count; `/metrics` itself is not counted, so a
+    scrape does not inflate the numbers);
+  - `events_published_total{event_type}`,
+    `events_stored_total{event_type}`, and
+    `events_dead_lettered_total{error_type}`, so the counters trace an
+    event from publish through storage or the dead-letter topic.
+
+```bash
+curl http://localhost:8000/metrics
+```
+
+Tests live in `backend/tests/test_observability.py`: response headers,
+counter and histogram deltas, the `/metrics` self-counting exclusion,
+the JSON formatter, and the structured request log line.
+
 ## Integration tests
 
 `backend/tests/test_integration.py` proves the whole pipeline against
@@ -353,6 +544,24 @@ the Confluent image (its start script sources `/etc/confluent/docker/*`).
 The broker binds host port 9092, as in Compose, so the advertised
 listener is known before the container starts.
 
+Both the Compose file and the test container set
+`KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1` (and the same for the
+transaction-state topic): the internal `__consumer_offsets` topic
+defaults to replication factor 3, which a one-broker cluster can never
+satisfy, so without it the group coordinator never becomes available
+and every consumer hangs on `FindCoordinator` with
+`COORDINATOR_NOT_AVAILABLE` while the producer keeps working. That is
+what the integration tests hit before this was set (CI run 51977899008:
+8,334 such responses across the run, zero records consumed).
+
+The readiness wait matches the log line KRaft-mode Kafka actually
+prints, `[KafkaRaftServer nodeId=1] Kafka Server started` (see
+`KAFKA_READY_PATTERN` in `test_integration.py`). The Zookeeper-era line
+`[KafkaServer id=1] started` never appears in KRaft mode, so waiting for
+it timed the tests out at setup even though the broker was up; a unit
+test in `test_kafka_wait.py` pins the pattern against the real KRaft
+line without needing Docker.
+
 The tests need a Docker daemon and skip cleanly without one, so they run
 in CI on every pull request and stay out of the way on machines without
 Docker. They share one stack for the module and build on each other's
@@ -360,20 +569,38 @@ state, so they run in file order.
 
 ```text
 .
-├── docker-compose.yml          # kafka, postgres, backend, consumer, frontend
+├── docker-compose.yml          # kafka, postgres, backend, consumer, frontend,
+│                               # flink cluster + job, seed + Iceberg export
+│                               # one-shot services
+├── docker-compose.prod.yml     # production overrides: restart, limits,
+│                               # log rotation, localhost-only ports
+├── docs/
+│   └── production.md           # production checklist: secrets, exposure,
+│                               # scaling, retention, backups, monitoring
+├── scripts/
+│   └── demo.sh                 # demo: up, status, down, clean
 ├── .env.example                # local config template (copy to .env)
 ├── backend/
 │   ├── app/
-│   │   ├── main.py             # FastAPI app: /health, POST /events
+│   │   ├── main.py             # FastAPI app: routes, middleware, lifespan
 │   │   ├── events.py           # GET /events: filters + pagination
 │   │   ├── schemas.py          # event schemas: registry, validation, GET /schemas
 │   │   ├── aggregations.py     # GET /stats/by-type, /stats/throughput
+│   │   ├── observability.py    # /metrics, request timing + ids, pipeline counters
+│   │   ├── logging_config.py   # structured JSON logging
 │   │   ├── config.py           # env-based settings
 │   │   ├── db.py               # SQLAlchemy engine + session
 │   │   ├── models.py           # events table model
 │   │   ├── kafka_producer.py   # publish events to Kafka
 │   │   ├── kafka_consumer.py   # consume events into Postgres, with
 │   │   │                       # retries and a dead-letter topic
+│   │   ├── iceberg_sink.py     # Apache Iceberg sink: analytics.events
+│   │   │                       # table (day + event_type partitions)
+│   │   ├── iceberg_export.py   # one-shot export: Postgres -> Iceberg
+│   │   ├── flink_job.py        # Apache Flink job: 1-minute per-type
+│   │   │                       # windowed counts, Kafka -> Postgres
+│   │   ├── flink_transforms.py # pure helpers for the Flink job: record
+│   │   │                       # parsing, window bounds, upsert SQL
 │   │   └── seed.py             # seed data generator: realistic demo events
 │   ├── tests/
 │   │   ├── test_health.py
@@ -382,9 +609,17 @@ state, so they run in file order.
 │   │   ├── test_seed.py        # seed generator: determinism, validity, send path
 │   │   ├── test_error_handling.py  # consumer retries, dead-letter topic
 │   │   ├── test_aggregations.py  # /stats/by-type + /stats/throughput
+│   │   ├── test_observability.py  # JSON logs, /metrics, request timing, counters
+│   │   ├── test_kafka_wait.py  # Kafka readiness pattern vs the KRaft log line
+│   │   ├── test_iceberg_sink.py  # Iceberg table, append/read, export job
+│   │   ├── test_flink_job.py   # Flink helpers, pipeline wiring (stubbed
+│   │   │                       # PyFlink), GET /stats/flink
 │   │   └── test_integration.py  # end-to-end: real Postgres + Kafka
 │   ├── requirements.txt
 │   └── Dockerfile
+├── flink/                      # Flink 1.20 image: Python + PyFlink +
+│   ├── Dockerfile              # Kafka/JDBC connector jars, job code
+│   └── requirements.txt        # apache-flink + pydantic-settings
 ├── frontend/                   # React + Vite + TypeScript dashboard
 │   ├── src/App.tsx             # dashboard shell, shows backend status
 │   ├── src/api.ts              # typed client for GET /events and /stats
@@ -397,31 +632,61 @@ state, so they run in file order.
 │   ├── src/api.test.ts
 │   ├── vitest.config.ts        # Vitest + jsdom test setup
 │   └── Dockerfile
-└── .github/workflows/ci.yml    # backend ruff + pytest, frontend build
+└── .github/workflows/ci.yml    # backend ruff + pytest, frontend build,
+                                # Compose validation
 ```
+
+## Production notes
+
+The base Compose file is a local demo setup: every port is published on
+all interfaces and the database password is the placeholder from
+`.env.example`. Before running the stack anywhere else, read
+[docs/production.md](docs/production.md) and start it with the
+production overrides:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+```
+
+The overrides add restart policies, CPU/memory limits, log rotation,
+localhost-only port bindings, and a backend healthcheck. The doc covers
+the rest of the checklist: real secrets in a `.env` file, keeping the API
+behind a reverse proxy with TLS (there is no authentication on the API),
+scaling the consumer, Kafka retention, Postgres backups, and what to
+monitor on `/metrics`.
 
 ## Milestone plan
 
 1. **Day 1 — Project scaffolding** (PR #1, open): repo layout, Docker Compose
    stack, FastAPI + Kafka + Postgres skeleton, React dashboard shell, CI.
-2. **Event query API** (this PR): `GET /events` with filters (type, source, time
+2. **Event query API** (PR #2, open): `GET /events` with filters (type, source, time
    range) and pagination, reading from Postgres.
-3. **Live dashboard feed** (this PR): event table in React, polling the
+3. **Live dashboard feed** (PR #3, open): event table in React, polling the
    query API, auto-refresh.
-4. **Aggregations and charts** (this PR): counts by event type and
+4. **Aggregations and charts** (PR #4, open): counts by event type and
    throughput over time, computed in SQL, rendered as charts.
-5. **Event schemas** (this PR): per-type payload validation and schema
+5. **Event schemas** (PR #5, open): per-type payload validation and schema
    versioning.
-6. **Seed data generator** (this PR): script that produces realistic
+6. **Seed data generator** (PR #6, open): script that produces realistic
    events so the dashboard can be demoed without manual curl calls.
 7. **Error handling** (PR #7, open): dead-letter topic for events that
    fail to store, retry handling in the consumer.
 8. **Integration tests** (PR #8, open): end-to-end tests with testcontainers (real Kafka
    and Postgres), coverage reporting.
-9. **Observability**: structured logging, a `/metrics` endpoint, basic
+9. **Observability** (PR #9, open): structured logging, a `/metrics` endpoint, basic
    request timing.
-10. **Polish and docs**: production-oriented Compose notes, demo script,
+10. **Polish and docs** (PR #10, open): production-oriented Compose notes, demo script,
     final README pass.
+11. **Apache Iceberg sink** (PR #11, skill-gap milestone): export stored
+    events from Postgres to an `analytics.events` Iceberg table in a local
+    filesystem warehouse (PyIceberg, SQL catalog on SQLite), partitioned by
+    day and event type, with a one-shot export job and tests.
+12. **Apache Flink stream processing** (this PR, skill-gap milestone):
+    PyFlink DataStream job counting events per type in 1-minute
+    tumbling windows, Kafka source in its own consumer group, JDBC sink
+    upserting into `flink_event_counts` in Postgres, served by
+    `GET /stats/flink`; Flink 1.20 cluster (jobmanager, taskmanager,
+    submitter) in Compose with the Flink UI on :8081.
 
 ## What Day 1 includes
 
