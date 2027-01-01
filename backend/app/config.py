@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     environment: str = "development"
     host: str = "0.0.0.0"
     port: int = 8000
+    # Log level for the structured JSON logs (DEBUG, INFO, WARNING, ERROR).
+    log_level: str = "INFO"
 
     database_url: str = (
         "postgresql+psycopg://streaming:streaming@localhost:5432/streaming"

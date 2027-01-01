@@ -8,11 +8,14 @@ from kafka.errors import KafkaError
 from pydantic import BaseModel, Field, ValidationError
 
 from . import models  # noqa: F401  (imported so models register on Base)
+from .aggregations import router as stats_router
 from .config import settings
 from .db import Base, engine
-from .aggregations import router as stats_router
 from .events import router as events_router
 from .kafka_producer import publish_event
+from .logging_config import setup_logging
+from .observability import observability_middleware
+from .observability import router as metrics_router
 from .schemas import (
     UnknownSchemaVersionError,
     router as schemas_router,
@@ -21,6 +24,11 @@ from .schemas import (
 
 logger = logging.getLogger(__name__)
 
+# Structured JSON logging from the moment the app is imported, so
+# anything logged during startup is already JSON. The lifespan hook
+# below re-applies it after uvicorn has configured its own loggers.
+setup_logging()
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -28,6 +36,11 @@ async def lifespan(app: FastAPI):
     from starting (health checks and tests still need to work), so a failure
     here is logged and the app keeps running; the database is required for
     the consumer, not for the API process itself."""
+    setup_logging()
+    logger.info(
+        "Backend starting",
+        extra={"environment": settings.environment},
+    )
     try:
         Base.metadata.create_all(bind=engine)
     except Exception:
@@ -36,9 +49,11 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)
+app.middleware("http")(observability_middleware)
 app.include_router(events_router)
 app.include_router(stats_router)
 app.include_router(schemas_router)
+app.include_router(metrics_router)
 
 
 class EventIn(BaseModel):

@@ -45,3 +45,15 @@ jobs:
       - name: Build
         run: npm run build
         working-directory: frontend
+
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Compose files
+        # config --quiet only validates and renders the merged config; it
+        # needs no daemon and pulls no images, so it also checks that the
+        # production overrides merge cleanly onto the base file.
+        run: |
+          docker compose config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml config --quiet

@@ -1,0 +1,86 @@
+# Production-oriented overrides for docker-compose.yml.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# This file only changes runtime behaviour; it does not change what the
+# services are. Compared with the base file it:
+#   - restarts every long-running service unless stopped,
+#   - caps CPU and memory per service and rotates container logs so a
+#     chatty service cannot fill the host disk,
+#   - binds every published port to localhost only, so Kafka and Postgres
+#     are not reachable from the network the host sits on,
+#   - adds a healthcheck to the backend (the /health endpoint), so a
+#     wedged backend is visible to the orchestrator.
+#
+# It deliberately does NOT set any password: put real secrets in a .env
+# file next to it (see docs/production.md) instead of committing them
+# here. See that doc for the rest of the production checklist.
+#
+# Compose merges the two files: a port mapping in this file replaces the
+# base file's mapping for the same container port, and the other keys
+# here add to (or replace) the base service definition.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-limits: &default-limits
+  deploy:
+    resources:
+      limits:
+        cpus: "1"
+        memory: 1G
+
+services:
+  kafka:
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9092:9092"
+      - "127.0.0.1:29092:29092"
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 2G
+
+  postgres:
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5432:5432"
+    logging: *default-logging
+    <<: *default-limits
+
+  backend:
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      # python:3.12-slim has no curl, so check /health with urllib.
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging: *default-logging
+    <<: *default-limits
+
+  consumer:
+    restart: unless-stopped
+    logging: *default-logging
+    <<: *default-limits
+
+  frontend:
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5173:5173"
+    logging: *default-logging
+    <<: *default-limits
