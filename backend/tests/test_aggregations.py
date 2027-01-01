@@ -122,12 +122,17 @@ def _bucket_index(when: datetime, bucket_seconds: int) -> int:
 
 def test_throughput_groups_events_into_buckets(client):
     now = datetime.now(timezone.utc)
-    # Two events in the bucket 5 minutes ago, one in the bucket 2 minutes
-    # ago; both buckets are inside the 15-minute window.
+    # Anchor the events to clock-aligned buckets: two events inside the
+    # bucket 5 minutes ago, one inside the bucket 2 minutes ago. Placing
+    # them at `now - 5min` and `now - 5min - 10s` directly flakes whenever
+    # the test runs within 10s after a minute boundary, because the two
+    # events then straddle the boundary into different buckets.
+    five_ago = now.replace(second=0, microsecond=0) - timedelta(minutes=5)
+    two_ago = now.replace(second=0, microsecond=0) - timedelta(minutes=2)
     _seed(
-        ("page_view", "web", {}, now - timedelta(minutes=5)),
-        ("click", "web", {}, now - timedelta(minutes=5, seconds=10)),
-        ("page_view", "web", {}, now - timedelta(minutes=2)),
+        ("page_view", "web", {}, five_ago + timedelta(seconds=30)),
+        ("click", "web", {}, five_ago + timedelta(seconds=20)),
+        ("page_view", "web", {}, two_ago + timedelta(seconds=30)),
     )
     response = client.get(
         "/stats/throughput",
@@ -144,8 +149,8 @@ def test_throughput_groups_events_into_buckets(client):
         for b in body["buckets"]
     }
     assert sum(counts.values()) == 3
-    assert counts[_bucket_index(now - timedelta(minutes=5), 60)] == 2
-    assert counts[_bucket_index(now - timedelta(minutes=2), 60)] == 1
+    assert counts[_bucket_index(five_ago, 60)] == 2
+    assert counts[_bucket_index(two_ago, 60)] == 1
 
 
 def test_throughput_fills_empty_buckets_with_zero(client):

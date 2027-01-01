@@ -21,6 +21,10 @@ frontend/.vite/
 # Docker
 *.log
 
+# Local Iceberg warehouse (app.iceberg_sink default): Parquet data files
+# and the SQLite catalog live here on local runs.
+data/
+
 # OS / editors
 .DS_Store
 .idea/

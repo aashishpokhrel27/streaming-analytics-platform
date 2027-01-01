@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     environment: str = "development"
     host: str = "0.0.0.0"
     port: int = 8000
+    # Log level for the structured JSON logs (DEBUG, INFO, WARNING, ERROR).
+    log_level: str = "INFO"
 
     database_url: str = (
         "postgresql+psycopg://streaming:streaming@localhost:5432/streaming"
@@ -28,6 +30,14 @@ class Settings(BaseSettings):
     consumer_max_retries: int = 3
     # Base delay in seconds before the first retry; doubles each attempt.
     consumer_retry_backoff_seconds: float = 1.0
+
+    # Apache Iceberg sink (app.iceberg_sink): local filesystem warehouse
+    # for the exported events table. In Compose this is a named volume
+    # mounted at /data/iceberg-warehouse; locally it is a directory
+    # under the repo (gitignored).
+    iceberg_warehouse_path: str = "./data/iceberg-warehouse"
+    iceberg_namespace: str = "analytics"
+    iceberg_table: str = "events"
 
 
 settings = Settings()
