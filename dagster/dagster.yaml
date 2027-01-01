@@ -1,0 +1,8 @@
+# Dagster instance configuration for the local demo stack.
+#
+# Storage is the default: run and event-log storage in SQLite files
+# under $DAGSTER_HOME (the dagster-home volume in Compose). That is
+# fine for a local demo; for anything shared, point storage at Postgres
+# with the dagster-postgres package instead (see docs/production.md).
+telemetry:
+  enabled: false

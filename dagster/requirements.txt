@@ -1,0 +1,5 @@
+# Dagster orchestration (app.dagster_defs): the webserver serves the
+# Dagster UI, the daemon runs the daily schedule. Versions verified on
+# PyPI when this milestone was built (both 1.13.35, released Dec 18, 2026).
+dagster==1.13.35
+dagster-webserver==1.13.35

@@ -4,7 +4,7 @@ Both endpoints aggregate in SQL (GROUP BY) so the database does the
 counting; the API only shapes the result and fills in empty buckets.
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
@@ -12,7 +12,7 @@ from sqlalchemy import Integer, func, select
 from sqlalchemy.orm import Session
 
 from .db import get_db
-from .models import Event
+from .models import DailyEventCount, Event, FlinkEventCount
 
 router = APIRouter(prefix="/stats", tags=["stats"])
 
@@ -175,4 +175,126 @@ def throughput(
         start=start,
         end=end,
         buckets=buckets,
+    )
+
+
+class FlinkCountRow(BaseModel):
+    """Events of one type counted by the Flink job in one window."""
+
+    window_start: datetime
+    window_end: datetime
+    event_type: str
+    event_count: int
+
+
+class FlinkCountsResponse(BaseModel):
+    """Flink-computed per-type windowed counts over the recent window."""
+
+    window_minutes: int
+    counts: list[FlinkCountRow]
+
+
+@router.get("/flink", response_model=FlinkCountsResponse)
+def flink_counts(
+    window_minutes: int = Query(
+        60, ge=1, le=MAX_WINDOW_MINUTES, description="How far back to look, in minutes"
+    ),
+    event_type: str | None = Query(
+        None, description="Only counts for this event type"
+    ),
+    db: Session = Depends(get_db),
+) -> FlinkCountsResponse:
+    """Per-type event counts computed by the Apache Flink job.
+
+    The job writes one row per (window, event type) into
+    flink_event_counts; this endpoint reads the rows back, newest window
+    first. Window bounds are naive UTC (see FlinkEventCount).
+    """
+    start = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
+        minutes=window_minutes
+    )
+    filters = [FlinkEventCount.window_start >= start]
+    if event_type is not None:
+        filters.append(FlinkEventCount.event_type == event_type)
+    rows = (
+        db.execute(
+            select(FlinkEventCount)
+            .where(*filters)
+            .order_by(
+                FlinkEventCount.window_start.desc(), FlinkEventCount.event_type.asc()
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return FlinkCountsResponse(
+        window_minutes=window_minutes,
+        counts=[
+            FlinkCountRow(
+                window_start=row.window_start,
+                window_end=row.window_end,
+                event_type=row.event_type,
+                event_count=row.event_count,
+            )
+            for row in rows
+        ],
+    )
+
+
+class DailyCountRow(BaseModel):
+    """Events of one type stored on one calendar day (UTC)."""
+
+    day: date
+    event_type: str
+    event_count: int
+
+
+class DailyCountsResponse(BaseModel):
+    """Dagster-computed per-day per-type counts over the recent days."""
+
+    days: int
+    counts: list[DailyCountRow]
+
+
+@router.get("/daily", response_model=DailyCountsResponse)
+def daily_counts(
+    days: int = Query(
+        30, ge=1, le=365, description="How many days back to look"
+    ),
+    event_type: str | None = Query(
+        None, description="Only counts for this event type"
+    ),
+    db: Session = Depends(get_db),
+) -> DailyCountsResponse:
+    """Per-day per-type event counts computed by the Dagster job.
+
+    The job writes one row per (day, event type) into
+    daily_event_counts; this endpoint reads the rows back, newest day
+    first. Days are UTC calendar days of `received_at`.
+    """
+    start = date.today() - timedelta(days=days - 1)
+    filters = [DailyEventCount.day >= start]
+    if event_type is not None:
+        filters.append(DailyEventCount.event_type == event_type)
+    rows = (
+        db.execute(
+            select(DailyEventCount)
+            .where(*filters)
+            .order_by(
+                DailyEventCount.day.desc(), DailyEventCount.event_type.asc()
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return DailyCountsResponse(
+        days=days,
+        counts=[
+            DailyCountRow(
+                day=row.day,
+                event_type=row.event_type,
+                event_count=row.event_count,
+            )
+            for row in rows
+        ],
     )

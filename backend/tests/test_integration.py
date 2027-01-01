@@ -16,6 +16,7 @@ dead-letter test sends two bad messages straight to Kafka.
 """
 
 import json
+import logging
 import threading
 
 import docker
@@ -34,6 +35,13 @@ from app.models import Event
 
 POSTGRES_IMAGE = "postgres:16"
 KAFKA_IMAGE = "apache/kafka:3.8.0"
+# Log line the broker prints once it is ready to accept clients. KRaft-mode
+# Kafka logs "[KafkaRaftServer nodeId=1] Kafka Server started"; the
+# Zookeeper-era "[KafkaServer id=1] started" line never appears, so waiting
+# for it times out after 180s even though the broker is up (CI runs
+# 51625777250 and 51815654034: 71 passed, 4 errors, all 4 integration
+# tests failing at setup on the wait).
+KAFKA_READY_PATTERN = r".*Kafka Server started.*"
 # The broker advertises this address to clients, so the host port must be
 # known before the container starts; bind it fixed (Compose does the same
 # with 9092:9092). Nothing else listens on 9092 on a CI runner.
@@ -87,13 +95,22 @@ class KafkaContainer(DockerContainer):
         self.with_env("CLUSTER_ID", KAFKA_CLUSTER_ID)
         self.with_env("KAFKA_NUM_PARTITIONS", "3")
         self.with_env("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "true")
+        # Single-node cluster: the internal __consumer_offsets topic (and
+        # __transaction_state) default to replication factor 3, which one
+        # broker can never satisfy, so the group coordinator never becomes
+        # available and consumers hang on FindCoordinator with
+        # COORDINATOR_NOT_AVAILABLE (8,334 such responses in CI run
+        # 51977899008 before this was set). 1 is correct here; raise it
+        # if the cluster ever grows past one broker.
+        self.with_env("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "1")
+        self.with_env("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
 
     def get_bootstrap_server(self) -> str:
         return f"localhost:{KAFKA_HOST_PORT}"
 
     def start(self, timeout: int = 180) -> "KafkaContainer":
         super().start()
-        LogMessageWaitStrategy(r".*\[KafkaServer id=\d+\] started.*").with_startup_timeout(
+        LogMessageWaitStrategy(KAFKA_READY_PATTERN).with_startup_timeout(
             timeout
         ).wait_until_ready(self)
         return self
@@ -101,7 +118,18 @@ class KafkaContainer(DockerContainer):
 
 @pytest.fixture(scope="module")
 def stack():
-    """Start Postgres + Kafka once for the module, then stop them."""
+    """Start Postgres + Kafka once for the module, then stop them.
+
+    kafka-python logs its consumer activity (group join, assignment,
+    fetches) at DEBUG/INFO under the ``kafka`` loggers, which default to
+    WARNING and would otherwise be invisible when a consumer stalls, so
+    turn them up here: on a failure the captured log shows what the
+    consumer was actually doing instead of nothing. (Plain logging, not
+    the ``caplog`` fixture, which is function-scoped and cannot be used
+    in a module-scoped fixture.)
+    """
+    kafka_logger = logging.getLogger("kafka")
+    kafka_logger.setLevel(logging.DEBUG)
     postgres = PostgresContainer(
         POSTGRES_IMAGE,
         username="streaming",
@@ -118,6 +146,7 @@ def stack():
     }
     kafka.stop()
     postgres.stop()
+    kafka_logger.setLevel(logging.WARNING)
 
 
 @pytest.fixture(scope="module")
@@ -244,13 +273,27 @@ def test_full_pipeline_post_to_kafka_to_postgres(app_stack):
     assert response.status_code == 200
     body = response.json()
     assert body["total"] == 3
-    assert [event["event_type"] for event in body["events"]] == [
-        "purchase",
-        "click",
+    # Newest first by (received_at, id) is the ordering the API
+    # guarantees. It is not the publish order: the producer keys by
+    # event_type, so page_view and purchase land on partition 2 while
+    # click lands on partition 0, and the consumer stores partitions in
+    # fetch order. Assert the ordering contract and the contents, not
+    # the order the events happened to be published in.
+    keys = [(event["received_at"], event["id"]) for event in body["events"]]
+    assert keys == sorted(keys, reverse=True)
+    assert {event["event_type"] for event in body["events"]} == {
         "page_view",
-    ]
-    assert body["events"][0]["payload"] == {"order_id": "ord-1", "amount": 49.99}
-    assert body["events"][0]["schema_version"] == 1
+        "click",
+        "purchase",
+    }
+    by_type = {event["event_type"]: event for event in body["events"]}
+    assert by_type["purchase"]["payload"] == {
+        "order_id": "ord-1",
+        "amount": 49.99,
+        # Validation fills in the default currency (see the schemas docs).
+        "currency": "USD",
+    }
+    assert by_type["purchase"]["schema_version"] == 1
 
     response = client.get("/stats/by-type")
     assert response.status_code == 200

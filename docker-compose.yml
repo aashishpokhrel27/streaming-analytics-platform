@@ -16,6 +16,14 @@ services:
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
       KAFKA_NUM_PARTITIONS: 3
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      # Single-node cluster: the internal __consumer_offsets topic (and
+      # __transaction_state) default to replication factor 3, which one
+      # broker can never satisfy, so the group coordinator never becomes
+      # available and consumers hang on FindCoordinator with
+      # COORDINATOR_NOT_AVAILABLE. 1 is correct here; raise it if the
+      # cluster ever grows past one broker.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
     volumes:
       - kafka-data:/var/lib/kafka/data
     healthcheck:
@@ -49,8 +57,14 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       KAFKA_TOPIC: events
       KAFKA_CONSUMER_GROUP: streaming-analytics
+      LOG_LEVEL: "INFO"
+      # Apache Iceberg sink: local warehouse for the exported events
+      # table (app.iceberg_sink); the export job writes to this volume.
+      ICEBERG_WAREHOUSE_PATH: /data/iceberg-warehouse
     ports:
       - "8000:8000"
+    volumes:
+      - iceberg-warehouse:/data/iceberg-warehouse
     depends_on:
       postgres:
         condition: service_healthy
@@ -69,6 +83,7 @@ services:
       KAFKA_DLQ_TOPIC: events.dlq
       CONSUMER_MAX_RETRIES: "3"
       CONSUMER_RETRY_BACKOFF_SECONDS: "1"
+      LOG_LEVEL: "INFO"
     depends_on:
       postgres:
         condition: service_healthy
@@ -85,6 +100,112 @@ services:
       - "5173:5173"
     depends_on:
       - backend
+
+  # Apache Flink 1.20 cluster for the stream-processing job (Day 12):
+  # the jobmanager serves the Flink UI on :8081, the taskmanager runs
+  # the job, and flink-job submits app.flink_job and stays attached
+  # while it runs. All three use the flink/Dockerfile image.
+  flink-jobmanager:
+    build:
+      context: .
+      dockerfile: flink/Dockerfile
+    container_name: streaming-flink-jobmanager
+    command: jobmanager
+    ports:
+      - "8081:8081"
+    environment:
+      JOB_MANAGER_RPC_ADDRESS: flink-jobmanager
+    depends_on:
+      - kafka
+      - postgres
+
+  flink-taskmanager:
+    build:
+      context: .
+      dockerfile: flink/Dockerfile
+    container_name: streaming-flink-taskmanager
+    command: taskmanager
+    environment:
+      JOB_MANAGER_RPC_ADDRESS: flink-jobmanager
+      TASK_MANAGER_NUMBER_OF_TASK_SLOTS: "2"
+    depends_on:
+      - flink-jobmanager
+
+  # Submits the PyFlink job (app.flink_job) and stays attached while it
+  # runs. The job reads the events topic in its own consumer group and
+  # upserts per-minute per-type counts into flink_event_counts.
+  # restart: on-failure re-submits after a crash; the job starts from
+  # the earliest offset and the upsert overwrites rather than duplicates.
+  flink-job:
+    build:
+      context: .
+      dockerfile: flink/Dockerfile
+    container_name: streaming-flink-job
+    command: >
+      flink run -m flink-jobmanager:8081
+      -py /opt/flink-job/app/flink_job.py
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: events
+      FLINK_KAFKA_GROUP_ID: streaming-analytics-flink
+      FLINK_WINDOW_SECONDS: "60"
+      FLINK_CHECKPOINT_INTERVAL_MS: "30000"
+      FLINK_JDBC_URL: jdbc:postgresql://postgres:5432/streaming
+      FLINK_JDBC_USER: streaming
+      FLINK_JDBC_PASSWORD: streaming
+      LOG_LEVEL: "INFO"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      flink-jobmanager:
+        condition: service_started
+      flink-taskmanager:
+        condition: service_started
+    restart: on-failure
+
+  # Dagster 1.13 orchestration for the batch side (Day 13): the
+  # webserver serves the Dagster UI on :3000, the daemon runs the daily
+  # pipeline schedule (02:00 UTC). Both use the dagster/Dockerfile
+  # image; the code location is app.dagster_defs.
+  dagster-webserver:
+    build:
+      context: .
+      dockerfile: dagster/Dockerfile
+    container_name: streaming-dagster-webserver
+    command: dagster-webserver -h 0.0.0.0 -p 3000 -w /opt/dagster-code/workspace.yaml
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: postgresql+psycopg://streaming:streaming@postgres:5432/streaming
+      ICEBERG_WAREHOUSE_PATH: /data/iceberg-warehouse
+      DAGSTER_DAILY_CRON: "0 2 * * *"
+      LOG_LEVEL: "INFO"
+    volumes:
+      - dagster-home:/opt/dagster-home
+      - iceberg-warehouse:/data/iceberg-warehouse
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  dagster-daemon:
+    build:
+      context: .
+      dockerfile: dagster/Dockerfile
+    container_name: streaming-dagster-daemon
+    command: dagster-daemon run -w /opt/dagster-code/workspace.yaml
+    environment:
+      DATABASE_URL: postgresql+psycopg://streaming:streaming@postgres:5432/streaming
+      ICEBERG_WAREHOUSE_PATH: /data/iceberg-warehouse
+      DAGSTER_DAILY_CRON: "0 2 * * *"
+      LOG_LEVEL: "INFO"
+    volumes:
+      - dagster-home:/opt/dagster-home
+      - iceberg-warehouse:/data/iceberg-warehouse
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   # One-shot seed data generator (not started by `docker compose up`).
   # Run it after the stack is up to fill the dashboard with demo traffic:
@@ -104,6 +225,25 @@ services:
       backend:
         condition: service_started
 
+  # One-shot Iceberg export (not started by `docker compose up`).
+  # Archives every stored event from Postgres to the Iceberg table:
+  #   docker compose --profile tools run --rm export-iceberg
+  export-iceberg:
+    build: ./backend
+    profiles: ["tools"]
+    command: python -m app.iceberg_export
+    environment:
+      DATABASE_URL: postgresql+psycopg://streaming:streaming@postgres:5432/streaming
+      ICEBERG_WAREHOUSE_PATH: /data/iceberg-warehouse
+      LOG_LEVEL: "INFO"
+    volumes:
+      - iceberg-warehouse:/data/iceberg-warehouse
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   kafka-data:
   postgres-data:
+  iceberg-warehouse:
+  dagster-home:
