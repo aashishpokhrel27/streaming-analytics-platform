@@ -24,7 +24,9 @@ from pydantic import ValidationError
 from .config import settings
 from .db import SessionLocal
 from .kafka_producer import publish_dead_letter
+from .logging_config import setup_logging
 from .models import Event
+from .observability import events_dead_lettered_total, events_stored_total
 from .schemas import UnknownSchemaVersionError, validate_event
 
 logger = logging.getLogger(__name__)
@@ -119,14 +121,21 @@ def send_to_dead_letter(
         logger.exception(
             "Could not publish dead letter for offset %s; record will be lost",
             record.offset,
+            extra={"offset": record.offset, "error_type": type(error).__name__},
         )
         return
+    events_dead_lettered_total.labels(error_type=type(error).__name__).inc()
     logger.warning(
         "Sent offset %s to dead-letter topic after %s attempt(s): %s: %s",
         record.offset,
         attempts,
         type(error).__name__,
         error,
+        extra={
+            "offset": record.offset,
+            "attempts": attempts,
+            "error_type": type(error).__name__,
+        },
     )
 
 
@@ -187,11 +196,17 @@ def handle_record(record: Any) -> str:
     while True:
         try:
             event = store_event(message)
+            events_stored_total.labels(event_type=event.event_type).inc()
             logger.info(
                 "Stored event id=%s type=%s offset=%s",
                 event.id,
                 event.event_type,
                 record.offset,
+                extra={
+                    "event_id": event.id,
+                    "event_type": event.event_type,
+                    "offset": record.offset,
+                },
             )
             return "stored"
         except Exception as exc:
@@ -209,6 +224,12 @@ def handle_record(record: Any) -> str:
                 type(exc).__name__,
                 exc,
                 delay,
+                extra={
+                    "offset": record.offset,
+                    "attempts": attempts,
+                    "error_type": type(exc).__name__,
+                    "retry_delay_seconds": round(delay, 1),
+                },
             )
             time.sleep(delay)
 
@@ -250,7 +271,7 @@ def consume_events(stop_after: int | None = None) -> int:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    setup_logging()
     logger.info(
         "Starting consumer for topic=%s group=%s servers=%s "
         "dlq_topic=%s max_retries=%s retry_backoff_seconds=%s",
@@ -260,5 +281,11 @@ if __name__ == "__main__":
         settings.kafka_dlq_topic,
         settings.consumer_max_retries,
         settings.consumer_retry_backoff_seconds,
+        extra={
+            "topic": settings.kafka_topic,
+            "consumer_group": settings.kafka_consumer_group,
+            "dlq_topic": settings.kafka_dlq_topic,
+            "max_retries": settings.consumer_max_retries,
+        },
     )
     consume_events()
