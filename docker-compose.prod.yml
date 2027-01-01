@@ -105,3 +105,15 @@ services:
     restart: unless-stopped
     logging: *default-logging
     <<: *default-limits
+
+  dagster-webserver:
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    logging: *default-logging
+    <<: *default-limits
+
+  dagster-daemon:
+    restart: unless-stopped
+    logging: *default-logging
+    <<: *default-limits

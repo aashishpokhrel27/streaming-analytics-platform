@@ -100,6 +100,26 @@ if it becomes one, the fix is a bigger instance or a read replica for
   the production overrides cap them (1G / 2G). Raise the taskmanager
   limit before raising the job's parallelism.
 
+## Dagster: storage, schedules, and the UI
+
+- The Dagster services keep their run and event-log storage in SQLite
+  files under `$DAGSTER_HOME` (the `dagster-home` volume). That is a
+  single-writer store: it is fine for a local demo, but for anything
+  shared, switch the instance to Postgres storage with the
+  `dagster-postgres` package and point `dagster.yaml` at the database.
+- The daily pipeline schedule only runs while the daemon is up. If the
+  daemon is down at 02:00 UTC, that day's run is missed, not queued:
+  re-run it from the Dagster UI (Assets > daily_pipeline_job > Materialize)
+  or with `dagster job execute`. The daily summary upsert makes a
+  re-run overwrite rather than duplicate rows, so a missed day is safe
+  to backfill.
+- The Dagster UI on `:3000` has no authentication: the production
+  overrides bind it to localhost, and it must stay behind the same
+  reverse proxy as the API if it is ever exposed.
+- The webserver and daemon share the `dagster-home` volume, so they
+  must run on the same host (or the same shared volume) or they will
+  each see a different run history.
+
 ## Retention and backups
 
 - Kafka keeps topics for 7 days by default. To change that, set

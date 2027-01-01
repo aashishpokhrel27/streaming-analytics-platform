@@ -1,0 +1,6 @@
+# Dagster code locations for the webserver and daemon. The module is the
+# definitions module in the backend's app package (copied into this
+# image at /opt/dagster-code/app); PYTHONPATH is set to
+# /opt/dagster-code in dagster/Dockerfile.
+load_from:
+  - python_module: app.dagster_defs

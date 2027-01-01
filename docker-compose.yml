@@ -165,6 +165,48 @@ services:
         condition: service_started
     restart: on-failure
 
+  # Dagster 1.13 orchestration for the batch side (Day 13): the
+  # webserver serves the Dagster UI on :3000, the daemon runs the daily
+  # pipeline schedule (02:00 UTC). Both use the dagster/Dockerfile
+  # image; the code location is app.dagster_defs.
+  dagster-webserver:
+    build:
+      context: .
+      dockerfile: dagster/Dockerfile
+    container_name: streaming-dagster-webserver
+    command: dagster-webserver -h 0.0.0.0 -p 3000 -w /opt/dagster-code/workspace.yaml
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: postgresql+psycopg://streaming:streaming@postgres:5432/streaming
+      ICEBERG_WAREHOUSE_PATH: /data/iceberg-warehouse
+      DAGSTER_DAILY_CRON: "0 2 * * *"
+      LOG_LEVEL: "INFO"
+    volumes:
+      - dagster-home:/opt/dagster-home
+      - iceberg-warehouse:/data/iceberg-warehouse
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  dagster-daemon:
+    build:
+      context: .
+      dockerfile: dagster/Dockerfile
+    container_name: streaming-dagster-daemon
+    command: dagster-daemon run -w /opt/dagster-code/workspace.yaml
+    environment:
+      DATABASE_URL: postgresql+psycopg://streaming:streaming@postgres:5432/streaming
+      ICEBERG_WAREHOUSE_PATH: /data/iceberg-warehouse
+      DAGSTER_DAILY_CRON: "0 2 * * *"
+      LOG_LEVEL: "INFO"
+    volumes:
+      - dagster-home:/opt/dagster-home
+      - iceberg-warehouse:/data/iceberg-warehouse
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   # One-shot seed data generator (not started by `docker compose up`).
   # Run it after the stack is up to fill the dashboard with demo traffic:
   #   docker compose --profile tools run --rm seed
@@ -204,3 +246,4 @@ volumes:
   kafka-data:
   postgres-data:
   iceberg-warehouse:
+  dagster-home:

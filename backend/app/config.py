@@ -52,5 +52,10 @@ class Settings(BaseSettings):
     flink_jdbc_user: str = "streaming"
     flink_jdbc_password: str = "streaming"
 
+    # Dagster orchestration (app.dagster_defs): the daily pipeline job
+    # (daily summary + Iceberg archive) runs on this cron schedule, in
+    # UTC, when the Dagster daemon is running. The default is 02:00 UTC.
+    dagster_daily_cron: str = "0 2 * * *"
+
 
 settings = Settings()

@@ -1,6 +1,6 @@
 """Database models."""
 
-from sqlalchemy import Column, DateTime, Integer, String, func
+from sqlalchemy import Column, Date, DateTime, Integer, String, func
 from sqlalchemy.types import JSON
 
 from .db import Base
@@ -49,5 +49,28 @@ class FlinkEventCount(Base):
     def __repr__(self) -> str:
         return (
             f"<FlinkEventCount window_start={self.window_start!r} "
+            f"event_type={self.event_type!r} event_count={self.event_count!r}>"
+        )
+
+
+class DailyEventCount(Base):
+    """One row of the Dagster job's output: how many events of one type
+    were stored on one calendar day (UTC).
+
+    Written by the daily Dagster job (app.dagster_defs), read by
+    GET /stats/daily. The primary key is (day, event_type), so a
+    re-run for a day that already has rows overwrites them instead of
+    duplicating them (see app.dagster_ops.DAILY_UPSERT_SQL).
+    """
+
+    __tablename__ = "daily_event_counts"
+
+    day = Column(Date, primary_key=True)
+    event_type = Column(String(128), primary_key=True)
+    event_count = Column(Integer, nullable=False)
+
+    def __repr__(self) -> str:
+        return (
+            f"<DailyEventCount day={self.day!r} "
             f"event_type={self.event_type!r} event_count={self.event_count!r}>"
         )

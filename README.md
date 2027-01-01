@@ -48,7 +48,10 @@ so the event history is queryable as a partitioned Parquet lake table
 as well as in Postgres. A Flink job reads the same topic in its own
 consumer group and writes per-minute per-type counts into Postgres (see
 [Apache Flink stream processing](#apache-flink-stream-processing)),
-served by `GET /stats/flink`.
+served by `GET /stats/flink`. Once a day at 02:00 UTC, a Dagster job
+rolls the stored events up into per-day per-type counts and archives
+them to Iceberg (see [Dagster orchestration](#dagster-orchestration)),
+served by `GET /stats/daily`.
 
 ## Tech stack
 
@@ -56,6 +59,7 @@ served by `GET /stats/flink`.
 | -------- | ------------------------------------------- |
 | Ingestion| Apache Kafka 3.8 (KRaft mode, no Zookeeper) |
 | Stream processing | Apache Flink 1.20 (PyFlink DataStream API, Kafka source, JDBC sink) |
+| Orchestration | Dagster 1.13 (assets, jobs, schedules) |
 | Backend  | Python 3.12, FastAPI, SQLAlchemy, kafka-python |
 | Storage  | Postgres 16, Apache Iceberg 0.12 (PyIceberg, local filesystem warehouse) |
 | Frontend | React 18, Vite 5, TypeScript                |
@@ -97,6 +101,7 @@ data, and print the URLs — run the demo script instead (see
 | Backend docs (Swagger) | http://localhost:8000/docs |
 | Metrics (Prometheus) | http://localhost:8000/metrics |
 | Flink UI | http://localhost:8081     |
+| Dagster UI | http://localhost:3000   |
 | Kafka    | localhost:9092 (host) / kafka:9092 (inside Compose) |
 | Postgres | localhost:5432           |
 
@@ -158,6 +163,7 @@ pytest tests -m "not integration"  # everything except them
 | `GET`      | `/stats/by-type` | Count stored events grouped by event type, most common first |
 | `GET`      | `/stats/throughput` | Events per time bucket over a recent window |
 | `GET`      | `/stats/flink` | Per-type event counts per 1-minute window, computed by the Flink job |
+| `GET`      | `/stats/daily` | Per-day per-type event counts, computed by the Dagster job |
 | `GET`      | `/metrics` | Prometheus metrics: request counts and durations, pipeline counters, process stats |
 | `GET`      | `/docs`   | Interactive Swagger UI                   |
 
@@ -412,6 +418,68 @@ job is not covered by tests: it needs a JVM and a cluster, so run
 `docker compose up` and watch the Flink UI and `GET /stats/flink` to
 prove it end to end.
 
+## Dagster orchestration
+
+The hot path (Kafka to Postgres) and the stream job (Flink) run on
+their own; Dagster owns the batch side. `backend/app/dagster_defs.py`
+defines three assets, one job, and one schedule:
+
+```text
+stored_events --(read the events table)--> daily_event_counts
+              \\--> iceberg_archive
+```
+
+- **`stored_events`**: reads the Postgres `events` table and reports
+  how many events are stored (plus the latest event id and received
+  time), as asset metadata. It is the ordering anchor: the two
+  downstream assets only run after a successful read.
+- **`daily_event_counts`**: rolls the stored events up into one row
+  per (day, event type) in `daily_event_counts` (UTC calendar days),
+  via the pure helpers in `backend/app/dagster_ops.py`. A re-run for a
+  day overwrites its rows instead of duplicating them, so a failed run
+  can simply be retried. Served by `GET /stats/daily`.
+- **`iceberg_archive`**: reuses the one-shot export job
+  (`app.iceberg_export`) to append every stored event to the
+  `analytics.events` Iceberg table. The export is append-only with no
+  watermark, so the same caveat applies as for the manual export: run
+  it twice and every row is exported twice.
+
+The `daily_pipeline_job` materializes all three assets, and the
+`daily_pipeline_schedule` runs it every day at 02:00 UTC
+(`DAGSTER_DAILY_CRON`). The services run in Compose:
+`dagster-webserver` (Dagster UI on http://localhost:3000) and
+`dagster-daemon` (runs the schedule); both use the `dagster/Dockerfile`
+image, which copies the backend's `app` package so the assets read the
+same settings as the backend. Run storage is SQLite files under
+`$DAGSTER_HOME` (the `dagster-home` volume); see docs/production.md
+for the Postgres-storage note.
+
+```bash
+# Check the schedule is loaded (Dagster UI), and read the job's output
+curl "http://localhost:8000/stats/daily?days=7"
+```
+
+Two things to know about the job as it stands:
+
+- The schedule only runs while the daemon is up: a missed 02:00 run is
+  not queued. Re-run it from the Dagster UI (Assets >
+  `daily_pipeline_job` > Materialize); the upsert makes the backfill
+  safe.
+- The daily counts are UTC calendar days of `received_at`, while the
+  Flink counts are 1-minute processing-time windows: the two answer
+  different questions (how many per day vs. how many per minute as
+  events arrived), so they are complementary, not redundant.
+
+Tests live in `backend/tests/test_dagster_defs.py`: the pure helpers
+(daily grouping, upsert overwrite behavior, the full materialize step),
+the asset wiring against a stubbed `dagster` module (asset keys and
+dependencies, job selection, schedule cron and default status), the
+asset bodies against SQLite (with the session factory and the Iceberg
+export stubbed), and the `/stats/daily` endpoint plus its filters. The
+live schedule is not covered by tests: it needs the daemon, so run
+`docker compose up` and watch the Dagster UI and `GET /stats/daily` to
+prove it end to end.
+
 ## Demo script
 
 `scripts/demo.sh` is the one-command way to show the platform working:
@@ -570,8 +638,8 @@ state, so they run in file order.
 ```text
 .
 ├── docker-compose.yml          # kafka, postgres, backend, consumer, frontend,
-│                               # flink cluster + job, seed + Iceberg export
-│                               # one-shot services
+│                               # flink cluster + job, dagster webserver +
+│                               # daemon, seed + Iceberg export one-shot services
 ├── docker-compose.prod.yml     # production overrides: restart, limits,
 │                               # log rotation, localhost-only ports
 ├── docs/
@@ -585,12 +653,14 @@ state, so they run in file order.
 │   │   ├── main.py             # FastAPI app: routes, middleware, lifespan
 │   │   ├── events.py           # GET /events: filters + pagination
 │   │   ├── schemas.py          # event schemas: registry, validation, GET /schemas
-│   │   ├── aggregations.py     # GET /stats/by-type, /stats/throughput
+│   │   ├── aggregations.py     # GET /stats/by-type, /stats/throughput,
+│   │   │                       # /stats/flink, /stats/daily
 │   │   ├── observability.py    # /metrics, request timing + ids, pipeline counters
 │   │   ├── logging_config.py   # structured JSON logging
 │   │   ├── config.py           # env-based settings
 │   │   ├── db.py               # SQLAlchemy engine + session
-│   │   ├── models.py           # events table model
+│   │   ├── models.py           # events, flink_event_counts,
+│   │   │                       # daily_event_counts tables
 │   │   ├── kafka_producer.py   # publish events to Kafka
 │   │   ├── kafka_consumer.py   # consume events into Postgres, with
 │   │   │                       # retries and a dead-letter topic
@@ -601,6 +671,11 @@ state, so they run in file order.
 │   │   │                       # windowed counts, Kafka -> Postgres
 │   │   ├── flink_transforms.py # pure helpers for the Flink job: record
 │   │   │                       # parsing, window bounds, upsert SQL
+│   │   ├── dagster_defs.py     # Dagster assets, daily job, 02:00 UTC
+│   │   │                       # schedule (stored events -> daily
+│   │   │                       # counts + Iceberg archive)
+│   │   ├── dagster_ops.py      # pure helpers for the Dagster job:
+│   │   │                       # daily grouping, upsert SQL
 │   │   └── seed.py             # seed data generator: realistic demo events
 │   ├── tests/
 │   │   ├── test_health.py
@@ -614,12 +689,19 @@ state, so they run in file order.
 │   │   ├── test_iceberg_sink.py  # Iceberg table, append/read, export job
 │   │   ├── test_flink_job.py   # Flink helpers, pipeline wiring (stubbed
 │   │   │                       # PyFlink), GET /stats/flink
+│   │   ├── test_dagster_defs.py  # Dagster helpers, asset wiring (stubbed
+│   │   │                       # Dagster), GET /stats/daily
 │   │   └── test_integration.py  # end-to-end: real Postgres + Kafka
 │   ├── requirements.txt
 │   └── Dockerfile
 ├── flink/                      # Flink 1.20 image: Python + PyFlink +
 │   ├── Dockerfile              # Kafka/JDBC connector jars, job code
 │   └── requirements.txt        # apache-flink + pydantic-settings
+├── dagster/                    # Dagster 1.13 image: webserver + daemon,
+│   ├── Dockerfile              # backend app package as the code location
+│   ├── requirements.txt        # dagster + dagster-webserver
+│   ├── dagster.yaml            # instance config: local storage, no telemetry
+│   └── workspace.yaml          # code location: app.dagster_defs
 ├── frontend/                   # React + Vite + TypeScript dashboard
 │   ├── src/App.tsx             # dashboard shell, shows backend status
 │   ├── src/api.ts              # typed client for GET /events and /stats
@@ -681,12 +763,18 @@ monitor on `/metrics`.
     events from Postgres to an `analytics.events` Iceberg table in a local
     filesystem warehouse (PyIceberg, SQL catalog on SQLite), partitioned by
     day and event type, with a one-shot export job and tests.
-12. **Apache Flink stream processing** (this PR, skill-gap milestone):
+12. **Apache Flink stream processing** (PR #12, skill-gap milestone):
     PyFlink DataStream job counting events per type in 1-minute
     tumbling windows, Kafka source in its own consumer group, JDBC sink
     upserting into `flink_event_counts` in Postgres, served by
     `GET /stats/flink`; Flink 1.20 cluster (jobmanager, taskmanager,
     submitter) in Compose with the Flink UI on :8081.
+13. **Dagster orchestration** (this PR, skill-gap milestone): Dagster
+    1.13 assets (`stored_events`, `daily_event_counts`,
+    `iceberg_archive`), a daily job and a 02:00 UTC schedule rolling
+    stored events up into `daily_event_counts` and archiving them to
+    the Iceberg table, served by `GET /stats/daily`; webserver and
+    daemon in Compose with the Dagster UI on :3000.
 
 ## What Day 1 includes
 
